@@ -897,6 +897,10 @@ public:
         return m_ghosting_fix_bootstrap_view_states->value();
     }
 
+    bool is_release_replaced_view_states_enabled() const {
+        return m_release_replaced_view_states->value();
+    }
+
     auto& get_fake_stereo_hook() {
         return m_fake_stereo_hook;
     }
@@ -1793,6 +1797,9 @@ private:
 
     const ModToggle::Ptr m_ghosting_fix{ ModToggle::create(generate_name("GhostingFix"), false) };
     const ModToggle::Ptr m_ghosting_fix_bootstrap_view_states{ ModToggle::create(generate_name("GhostingFixBootstrapViewStates"), false) };
+    // Mopic: the scene states UEVR's LocalPlayer PostInitProperties replay allocates over are released (Destroy) a few
+    // seconds later on the game thread (FFakeStereoRenderingHook::release_replaced_view_states).
+    const ModToggle::Ptr m_release_replaced_view_states{ ModToggle::create(generate_name("ReleaseReplacedViewStates"), true) };
     // Version of the Mopic config defaults this config.txt has been migrated to (see Mods::reload_config).
     // Mods.cpp's MOPIC_CONFIG_VERSION: a reset config holds every current default, and a lower version would run the
     // migrations on it again (migration 3 would take an N of 30 chosen after the reset back to 15; migration 4 would turn
@@ -2160,6 +2167,7 @@ public:
             *m_custom_z_near_enabled,
             *m_ghosting_fix,
             *m_ghosting_fix_bootstrap_view_states,
+            *m_release_replaced_view_states,
             *m_mopic_config_version,
             *m_mopic_force_windowed_fullscreen,
             *m_native_stereo_fix,
