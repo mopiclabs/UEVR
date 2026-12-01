@@ -5281,6 +5281,10 @@ bool VR::should_defer_stalker2_openxr_frame_for_transition(const char* reason) {
 void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     ZoneScopedN(__FUNCTION__);
 
+    if (m_fake_stereo_hook != nullptr) {
+        m_fake_stereo_hook->release_replaced_view_states(); // Mopic: VR_ReleaseReplacedViewStates
+    }
+
     // Exact Native selection excludes optional Mono/DIBR modes on every branch.
     const auto letterbox_runtime = get_runtime();
     uevr::swgr_letterbox::update(m_compatibility_swgr_letterboxing->value(),
@@ -9782,6 +9786,12 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
             ImGui::Unindent();
         }
+
+        m_release_replaced_view_states->draw("Release Replaced View States");
+        ImGui::TextWrapped(
+            "Default on. Starting stereo, UEVR re-runs the LocalPlayer's PostInitProperties, which allocates new view states "
+            "over the old ones. The replaced one (the 2D view's) is released a few seconds later with its history buffers. "
+            "Hogwarts Legacy injected after its title came up: ~850 MB of video memory.");
 
         ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
         if (ImGui::TreeNode("Native Stereo Fix")) {

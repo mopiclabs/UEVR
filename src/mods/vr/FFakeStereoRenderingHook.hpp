@@ -927,6 +927,10 @@ public:
 
     bool is_nascar_native_ready() const { return m_nascar_native_ready.load(std::memory_order_acquire); }
 
+    // Mopic, VR_ReleaseReplacedViewStates: game thread (VR::on_pre_engine_tick). Destroys the scene states the LocalPlayer
+    // PostInitProperties replay allocated over, once they have gone unrendered for a while (see post_init_properties).
+    void release_replaced_view_states();
+
     // Turns the Native Stereo Fix off for the session when it keeps failing to activate while the game renders
     // 3D view families, so the title falls back to plain native stereo instead of an unrendered right eye.
     void update_native_stereo_fix_watchdog();
@@ -1609,6 +1613,18 @@ private:
     mutable uevr::native_frame::Recorder<> m_native_frame_diagnostics{};
     std::atomic<uint64_t> m_native_stereo_ue57_capability_failure_generation{};
     std::atomic_bool m_native_stereo_localplayer_bootstrap_failed{};
+    // Scene states the PostInitProperties replay allocated over (VR_ReleaseReplacedViewStates). Both sides run on the
+    // game thread; the mutex only guards against a title that calls GetProjectionData elsewhere.
+    std::mutex m_replaced_view_states_mtx{};
+    struct ReplacedViewState {
+        uintptr_t state{};
+        uintptr_t vtable{};
+        uintptr_t destroy{};
+        int32_t index{};
+        std::chrono::steady_clock::time_point replaced_at{};
+        uint32_t ticks{};
+    };
+    std::vector<ReplacedViewState> m_replaced_view_states{};
     std::atomic_bool m_ktjl_view_states_ready{};
 
     safetyhook::InlineHook m_localplayer_get_viewpoint_hook{};
