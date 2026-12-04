@@ -69,6 +69,76 @@
 namespace {
 bool is_stalker2_executable_cached();
 bool is_dune_awakening_executable_cached();
+
+// The engine paths where a resolution change rebuilds live (the slider's version policy): UE 4.27 and 5.3+ (5.7+
+// included), by the version string, else by the file version.
+struct OpenXRResolutionReconfigurePolicy {
+    bool live_allowed{false};
+    std::string version{"0.00"};
+    const char* reason{"unknown_version"};
+};
+
+const OpenXRResolutionReconfigurePolicy& openxr_legacy_live_policy() {
+    static const auto result = []() {
+        const auto disk_version = sdk::get_file_version_info();
+        const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
+
+        if (str_version != "0.00") {
+            const auto live_allowed =
+                str_version.starts_with("4.27") ||
+                str_version.starts_with("5.3") ||
+                str_version.starts_with("5.4") ||
+                str_version.starts_with("5.5") ||
+                str_version.starts_with("5.6") ||
+                str_version.starts_with("5.7") ||
+                str_version.starts_with("5.8") ||
+                str_version.starts_with("5.9");
+
+            return OpenXRResolutionReconfigurePolicy{
+                .live_allowed = live_allowed,
+                .version = str_version,
+                .reason = live_allowed ? "legacy_safe_band" : "blocked_ue50_52_or_unknown"
+            };
+        }
+
+        const auto major = (disk_version.dwFileVersionMS >> 16) & 0xFFFF;
+        const auto minor = disk_version.dwFileVersionMS & 0xFFFF;
+        const auto live_allowed = (major == 4 && minor == 27) || (major == 5 && minor >= 3);
+        std::ostringstream version{};
+        version << "file_version_" << major << "." << minor;
+
+        return OpenXRResolutionReconfigurePolicy{
+            .live_allowed = live_allowed,
+            .version = version.str(),
+            .reason = live_allowed ? "legacy_safe_file_version_band" : "blocked_file_version"
+        };
+    }();
+
+    return result;
+}
+
+bool is_older_ue4(const OpenXRResolutionReconfigurePolicy& policy) {
+    return policy.version.starts_with("4.") || policy.version.starts_with("file_version_4.");
+}
+}
+
+// Before an automatic level step changes the eye size (OpenXR::apply_autores_level): whether
+// on_openxr_resolution_scale_changed will rebuild live on this engine path. A refused step must not touch the eye size
+// at all: the game reads it every frame (OpenXR::get_width/get_height), and a size set only for the refusal to put it
+// back reallocated the view target and the Native Stereo Fix capture twice (3080 laptop, Black Myth: Wukong with
+// VR_AutoResLevelOnAnyEngine=false, 2026-11-26: 1280x1440 -> 1600x1800 -> 1280x1440 in 150 ms, one black right-eye
+// sample after it). UE 5.7+ is inside the version band, so its invalidation path is never refused here.
+bool VR::autores_level_rebuilds_live(uint32_t old_width, uint32_t old_height, uint32_t new_width, uint32_t new_height) {
+    const auto& policy = openxr_legacy_live_policy();
+
+    if (uevr::autores::level_step_rebuilds_live(policy.live_allowed, m_autores_level_on_any_engine->value(), is_older_ue4(policy),
+            is_stalker2_executable_cached())) {
+        return true;
+    }
+
+    SPDLOG_WARN("[autores] No live rebuild on this engine path; version={} reason={}: no level steps [{}x{}]->[{}x{}]",
+        policy.version, policy.reason, old_width, old_height, new_width, new_height);
+    return false;
 }
 
 std::shared_ptr<VR>& VR::get() {
@@ -100,57 +170,15 @@ bool VR::on_openxr_resolution_scale_changed(
         ue57_invalidated = m_fake_stereo_hook->invalidate_ue57_resolution_dependent_state(old_width, old_height, new_width, new_height);
     }
 
-    struct OpenXRResolutionReconfigurePolicy {
-        bool live_allowed{false};
-        std::string version{"0.00"};
-        const char* reason{"unknown_version"};
-    };
-
-    const auto legacy_live_policy = []() {
-        static const auto result = []() {
-            const auto disk_version = sdk::get_file_version_info();
-            const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
-
-            if (str_version != "0.00") {
-                const auto live_allowed =
-                    str_version.starts_with("4.27") ||
-                    str_version.starts_with("5.3") ||
-                    str_version.starts_with("5.4") ||
-                    str_version.starts_with("5.5") ||
-                    str_version.starts_with("5.6") ||
-                    str_version.starts_with("5.7") ||
-                    str_version.starts_with("5.8") ||
-                    str_version.starts_with("5.9");
-
-                return OpenXRResolutionReconfigurePolicy{
-                    .live_allowed = live_allowed,
-                    .version = str_version,
-                    .reason = live_allowed ? "legacy_safe_band" : "blocked_ue50_52_or_unknown"
-                };
-            }
-
-            const auto major = (disk_version.dwFileVersionMS >> 16) & 0xFFFF;
-            const auto minor = disk_version.dwFileVersionMS & 0xFFFF;
-            const auto live_allowed = (major == 4 && minor == 27) || (major == 5 && minor >= 3);
-            std::ostringstream version{};
-            version << "file_version_" << major << "." << minor;
-
-            return OpenXRResolutionReconfigurePolicy{
-                .live_allowed = live_allowed,
-                .version = version.str(),
-                .reason = live_allowed ? "legacy_safe_file_version_band" : "blocked_file_version"
-            };
-        }();
-
-        return result;
-    }();
+    const auto& legacy_live_policy = openxr_legacy_live_policy();
 
     // A VR_AutoRes level step on an engine path the policy keeps the slider from (VR_AutoResLevelOnAnyEngine): UE 5.0-5.2
     // and versions UEVR can't read, as the measured titles were (TEKKEN 8 demo and Sonic Racing: CrossWorlds read as
-    // file_version_1.0). Not an older UE4, and Stalker 2 never.
-    const auto older_ue4 = legacy_live_policy.version.starts_with("4.") || legacy_live_policy.version.starts_with("file_version_4.");
+    // file_version_1.0). Not an older UE4, and Stalker 2 never. The same decision autores_level_rebuilds_live makes
+    // before the eye size changes, so an automatic step that gets here is not refused.
     const auto automatic_live = automatic && !ue57_invalidated && !legacy_live_policy.live_allowed &&
-        m_autores_level_on_any_engine->value() && !older_ue4 && !is_stalker2_executable_cached();
+        uevr::autores::level_step_rebuilds_live(false, m_autores_level_on_any_engine->value(), is_older_ue4(legacy_live_policy),
+            is_stalker2_executable_cached());
 
     if (automatic_live) {
         SPDLOG_INFO("[autores] Live rebuild although version={} reason={} (VR_AutoResLevelOnAnyEngine) [{}x{}]->[{}x{}]",
@@ -3167,6 +3195,244 @@ std::optional<std::string> VR::initialize_openvr_input() {
     return std::nullopt;
 }
 
+std::optional<std::string> VR::on_initialize() {
+    start_openxr_prewarm();
+    return Mod::on_initialize();
+}
+
+namespace {
+DWORD WINAPI openxr_prewarm_thread(LPVOID param) {
+    auto state = std::unique_ptr<std::shared_ptr<VR::OpenXRPrewarm>>((std::shared_ptr<VR::OpenXRPrewarm>*)param);
+
+    try {
+        VR::run_openxr_prewarm(*state);
+    } catch (...) {
+        std::scoped_lock lock{(*state)->mutex};
+        (*state)->error = "exception";
+        (*state)->done = true;
+        (*state)->cv.notify_all();
+    }
+
+    state.reset();
+
+    HMODULE self{};
+
+    // The reference taken in start_openxr_prewarm(): no unload can unmap this code under the thread, and nothing
+    // joins it (no DllMain wait at exit).
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)&openxr_prewarm_thread, &self) && self != nullptr) {
+        FreeLibraryAndExitThread(self, 0);
+    }
+
+    return 0;
+}
+}
+
+// Framework init (Mods::on_initialize), ~1 s before the first-frame initialization on Present. Only when the frontend
+// has already loaded openxr_loader.dll and not openvr_api.dll: initialize_openvr() then always gives way to OpenXR, so
+// starting OpenXR here can't change which runtime is used. The extension choices come from config.txt (options are
+// not loaded yet); adopt_openxr_prewarm() compares them with the loaded options and discards a mismatch.
+void VR::start_openxr_prewarm() try {
+    if (m_openxr_prewarm != nullptr || g_framework == nullptr) {
+        return;
+    }
+
+    if (GetModuleHandleW(L"openxr_loader.dll") == nullptr || GetModuleHandleW(L"openvr_api.dll") != nullptr) {
+        spdlog::info("[XrPrewarm] not started: openxr_loader.dll not pre-loaded (or openvr_api.dll loaded)");
+        return;
+    }
+
+    utility::Config cfg{ Framework::get_persistent_dir("config.txt").string() };
+
+    if (!cfg.get<bool>(m_openxr_prewarm_option->get_config_name()).value_or(m_openxr_prewarm_option->default_value())) {
+        spdlog::info("[XrPrewarm] off (VR_OpenXRPrewarm=false): OpenXR starts on the first frame as before");
+        return;
+    }
+
+    auto state = std::make_shared<OpenXRPrewarm>();
+    state->perf_log = cfg.get<bool>(m_perf_log->get_config_name()).value_or(m_perf_log->default_value());
+    state->autores = cfg.get<bool>(m_autores->get_config_name()).value_or(m_autores->default_value());
+    state->dx12 = g_framework->is_dx12();
+    state->started = std::chrono::steady_clock::now();
+
+    HMODULE self{};
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&openxr_prewarm_thread, &self) ||
+        self == nullptr) {
+        spdlog::warn("[XrPrewarm] could not pin UEVR's module; not started");
+        return;
+    }
+
+    auto param = new std::shared_ptr<OpenXRPrewarm>(state);
+    auto thread = CreateThread(nullptr, 0, &openxr_prewarm_thread, param, 0, nullptr);
+
+    if (thread == nullptr) {
+        delete param;
+        FreeLibrary(self);
+        spdlog::warn("[XrPrewarm] could not start its thread");
+        return;
+    }
+
+    CloseHandle(thread);
+    m_openxr_prewarm = state;
+    spdlog::info("[XrPrewarm] started (perf log {}, AutoRes {}, {})", state->perf_log, state->autores,
+        state->dx12 ? "D3D12" : "D3D11");
+} catch (...) {
+    spdlog::warn("[XrPrewarm] start threw; OpenXR starts on the first frame as before");
+}
+
+// The worker: the same extension choices as initialize_openxr() (keep the two lists in step), then xrCreateInstance
+// and xrGetSystem. Touches nothing of UEVR's but its own state.
+void VR::run_openxr_prewarm(std::shared_ptr<OpenXRPrewarm> state) {
+    std::vector<const char*> extensions{};
+    std::unordered_set<std::string> enabled{};
+    bool performance_settings{};
+
+    extensions.push_back(state->dx12 ? XR_KHR_D3D12_ENABLE_EXTENSION_NAME : XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
+
+    uint32_t extension_count{};
+    auto result = xrEnumerateInstanceExtensionProperties(nullptr, 0, &extension_count, nullptr);
+    std::vector<XrExtensionProperties> extension_properties(extension_count, {XR_TYPE_EXTENSION_PROPERTIES});
+
+    if (!XR_FAILED(result)) {
+        result = xrEnumerateInstanceExtensionProperties(nullptr, extension_count, &extension_count, extension_properties.data());
+    }
+
+    if (!XR_FAILED(result)) {
+        std::unordered_set<std::string> wanted{
+            XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
+            XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME,
+            uevr::steam_frame::extension
+        };
+
+        if (state->perf_log) {
+            wanted.insert(XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
+        }
+
+        if (state->autores) {
+            wanted.insert(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+        }
+
+        for (const auto& property : extension_properties) {
+            if (wanted.contains(property.extensionName)) {
+                enabled.insert(property.extensionName);
+                performance_settings = performance_settings ||
+                    std::string_view{property.extensionName} == XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
+                extensions.push_back(property.extensionName);
+            }
+        }
+    }
+
+    XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
+    create_info.enabledExtensionCount = (uint32_t)extensions.size();
+    create_info.enabledExtensionNames = extensions.data();
+
+    std::string application_name{"UEVR"};
+
+    if (const auto full_path = utility::get_module_pathw(utility::get_executable()); full_path) {
+        application_name += "_" + std::filesystem::path(*full_path).stem().string();
+
+        if (application_name.length() >= XR_MAX_APPLICATION_NAME_SIZE) {
+            application_name = application_name.substr(0, XR_MAX_APPLICATION_NAME_SIZE - 1);
+        }
+    }
+
+    strcpy(create_info.applicationInfo.applicationName, application_name.c_str());
+    create_info.applicationInfo.applicationName[XR_MAX_APPLICATION_NAME_SIZE - 1] = '\0';
+    create_info.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
+
+    XrInstance instance{XR_NULL_HANDLE};
+    XrSystemId system{XR_NULL_SYSTEM_ID};
+    std::string error{};
+
+    result = xrCreateInstance(&create_info, &instance);
+
+    if (result != XR_SUCCESS || instance == XR_NULL_HANDLE) {
+        error = "xrCreateInstance " + std::to_string((int32_t)result);
+        instance = XR_NULL_HANDLE;
+    } else {
+        XrSystemGetInfo system_info{XR_TYPE_SYSTEM_GET_INFO};
+        system_info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+        result = xrGetSystem(instance, &system_info, &system);
+
+        if (result != XR_SUCCESS) {
+            error = "xrGetSystem " + std::to_string((int32_t)result);
+            system = XR_NULL_SYSTEM_ID; // the instance is still handed over; initialize_openxr() retries the system
+        }
+    }
+
+    std::scoped_lock lock{state->mutex};
+    state->instance = instance;
+    state->system = system;
+    state->enabled_extensions = std::move(enabled);
+    state->performance_settings_enabled = performance_settings;
+    state->error = error;
+    state->finished = std::chrono::steady_clock::now();
+    state->done = true;
+    state->cv.notify_all();
+
+    spdlog::info("[XrPrewarm] instance {} and system {} ready {} ms after framework init{}{}", (void*)instance,
+        (uint64_t)system, std::chrono::duration_cast<std::chrono::milliseconds>(state->finished - state->started).count(),
+        error.empty() ? "" : "; error ", error);
+}
+
+// From initialize_openxr(), on the first-frame initialization (the presenting thread). Waits only for the rest of the
+// worker's run; a mismatch or failure leaves m_openxr empty, which is today's path.
+void VR::adopt_openxr_prewarm() {
+    auto state = std::move(m_openxr_prewarm);
+
+    if (state == nullptr) {
+        return;
+    }
+
+    const auto wait_start = std::chrono::steady_clock::now();
+    std::unique_lock lock{state->mutex};
+
+    if (!state->cv.wait_for(lock, std::chrono::seconds{60}, [&]() { return state->done; })) {
+        // The worker still holds its own reference; whatever it makes is left alone (a leaked instance, not a race).
+        spdlog::warn("[XrPrewarm] not ready after 60 s; OpenXR starts here as before");
+        return;
+    }
+
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wait_start).count();
+    std::string reason{};
+
+    if (state->instance == XR_NULL_HANDLE) {
+        reason = "it failed (" + state->error + ")";
+    } else if (state->perf_log != m_perf_log->value() || state->autores != m_autores->value()) {
+        reason = "the loaded config differs (perf log / AutoRes)";
+    } else if (state->dx12 != g_framework->is_dx12()) {
+        reason = "the renderer differs";
+    } else if (m_ktjl_openxr_factory_repair->value() && g_framework->is_dx12()) {
+        reason = "the KTJL factory repair needs the instance made on this thread";
+    } else if (m_requested_runtime_name->value() != "openxr_loader.dll") {
+        reason = "the requested runtime is " + m_requested_runtime_name->value();
+    } else if (!m_openxr_prewarm_option->value()) {
+        reason = "VR_OpenXRPrewarm is off in the loaded config";
+    }
+
+    if (!reason.empty()) {
+        if (state->instance != XR_NULL_HANDLE) {
+            xrDestroyInstance(state->instance);
+        }
+
+        spdlog::info("[XrPrewarm] not used: {}; OpenXR starts here as before (waited {} ms)", reason, waited);
+        return;
+    }
+
+    m_openxr->instance = state->instance;
+    m_openxr->system = state->system;
+    m_openxr->enabled_extensions = state->enabled_extensions;
+    m_openxr->performance_settings_enabled = state->performance_settings_enabled;
+
+    for (const auto& name : state->enabled_extensions) {
+        spdlog::info("[VR] Enabling {} extension (prewarmed instance)", name);
+    }
+
+    spdlog::info("[XrPrewarm] using the prewarmed instance{} (waited {} ms on the first frame)",
+        state->system == XR_NULL_SYSTEM_ID ? " (system retried here)" : " and system", waited);
+}
+
 std::optional<std::string> VR::initialize_openxr() {
     ZoneScopedN(__FUNCTION__);
 
@@ -3194,6 +3460,10 @@ std::optional<std::string> VR::initialize_openxr() {
 
     m_openxr->needs_pose_update = true;
     m_openxr->got_first_poses = false;
+
+    // VR_OpenXRPrewarm: sets m_openxr->instance (and system) when the framework-init worker made them to match, so
+    // the two steps below find them existing; otherwise they run here as before.
+    adopt_openxr_prewarm();
 
     // Step 1: Create an instance
     spdlog::info("[VR] Creating OpenXR instance");
@@ -5010,6 +5280,10 @@ bool VR::should_defer_stalker2_openxr_frame_for_transition(const char* reason) {
 
 void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     ZoneScopedN(__FUNCTION__);
+
+    if (m_fake_stereo_hook != nullptr) {
+        m_fake_stereo_hook->release_replaced_view_states(); // Mopic: VR_ReleaseReplacedViewStates
+    }
 
     // Exact Native selection excludes optional Mono/DIBR modes on every branch.
     const auto letterbox_runtime = get_runtime();
@@ -7636,12 +7910,9 @@ void VR::on_pre_viewport_client_draw(void* viewport_client, void* viewport, void
     }
 }
 
-void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
-    ZoneScopedN(__FUNCTION__);
-
-    std::scoped_lock _{m_reinitialize_mtx};
-
-    auto runtime = get_runtime();
+// The cvars update_hmd_state writes every frame. Each one's first lookup scans the game module (string references, and
+// for GetInt the console-variable vtable layout): about 1 s in all on Black Myth: Wukong.
+void VR::apply_hmd_state_cvars() {
     if (m_uncap_framerate->value()) {
         sdk::set_cvar_data_float(L"Engine", L"t.MaxFPS", 500.0f);
     }
@@ -7656,13 +7927,50 @@ void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
             sdk::set_cvar_int(L"Slate", L"Slate.AllowBackgroundBlurWidgets", 0);
         }
     }
+}
 
-    // With Slate.DrawToVRRenderTarget 0 a UE4/UE5.0-5.3 game draws Slate to the swapchain, past the UI redirect
-    // (Stellar Blade). Keep it at 1 only while the redirect is on (the hook's own condition, and a redirected DrawWindow
-    // within the last second): with 1 and no redirect, Slate would draw over the scene target.
-    if (m_fake_stereo_hook != nullptr && is_legacy_slate_vr_target_runtime_cached()) {
-        update_slate_draw_to_vr_target(is_hmd_active() && !is_stereo_emulation_enabled() &&
-            m_fake_stereo_hook->is_legacy_slate_redirect_recent(std::chrono::seconds(1)));
+// Called once on the first-frame worker (Framework::async_first_frame_thread) after the mods' initialization: does the
+// first lookups of update_hmd_state's cvars there, so the first Presents after the OpenXR session is READY (DLSS-G's
+// pacer under frame generation) find them cached instead of scanning the module (~1 s on Wukong). The sdk lookup
+// caches have no lock of their own: this runs while every Present takes the deferred path (nothing of UEVR's), and
+// update_hmd_state skips the writes until it is done.
+void VR::prime_hmd_state_cvars() try {
+    const auto start = std::chrono::steady_clock::now();
+    m_hmd_state_cvars_priming = true;
+
+    apply_hmd_state_cvars();
+
+    if (is_legacy_slate_vr_target_runtime_cached()) {
+        sdk::find_cvar_cached(L"SlateRHIRenderer", L"Slate.DrawToVRRenderTarget");
+    }
+
+    m_hmd_state_cvars_primed = true;
+    spdlog::info("[Startup] HMD-state cvar lookups primed on the first-frame worker in {} ms",
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+} catch (...) {
+    m_hmd_state_cvars_primed = true; // the Present path looks them up as before
+    spdlog::warn("[Startup] priming the HMD-state cvar lookups threw; they are looked up on the Present as before");
+}
+
+void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
+    ZoneScopedN(__FUNCTION__);
+
+    std::scoped_lock _{m_reinitialize_mtx};
+
+    auto runtime = get_runtime();
+
+    // While the first-frame worker primes these lookups (prime_hmd_state_cvars) they are skipped here, so a Present
+    // never waits for them; the worker finishes before the first Present that starts VR, so in practice none is skipped.
+    if (!m_hmd_state_cvars_priming.load() || m_hmd_state_cvars_primed.load()) {
+        apply_hmd_state_cvars();
+
+        // With Slate.DrawToVRRenderTarget 0 a UE4/UE5.0-5.3 game draws Slate to the swapchain, past the UI redirect
+        // (Stellar Blade). Keep it at 1 only while the redirect is on (the hook's own condition, and a redirected
+        // DrawWindow within the last second): with 1 and no redirect, Slate would draw over the scene target.
+        if (m_fake_stereo_hook != nullptr && is_legacy_slate_vr_target_runtime_cached()) {
+            update_slate_draw_to_vr_target(is_hmd_active() && !is_stereo_emulation_enabled() &&
+                m_fake_stereo_hook->is_legacy_slate_redirect_recent(std::chrono::seconds(1)));
+        }
     }
 
     if (!is_using_afr()) {
@@ -8854,6 +9162,9 @@ void VR::update_autores() {
     const auto new_engine_frame = m_frame_count != m_autores_last_frame_count;
     m_autores_last_frame_count = m_frame_count;
     m_autores_frame_generation.on_present(ns(now), new_engine_frame, stall);
+    // A fade's burst of Presents without a new engine frame (AutoResPolicy.hpp RepeatBurstClock); not under frame
+    // generation, where every engine frame presents more than once.
+    m_autores_repeat_burst.on_present(ns(now), !new_engine_frame && !m_autores_frame_generation.on);
 
     m_autores_controller.on_present(*m_openxr, *m_cvar_manager, AutoResController::Inputs{
         .enabled = m_autores->value(),
@@ -8862,6 +9173,7 @@ void VR::update_autores() {
         .level_interval_seconds = m_autores_level_interval_seconds->value(),
         .loading = loading,
         .frame_generation = m_autores_frame_generation.on,
+        .repeat_burst_ns = m_autores_repeat_burst.last_burst_ns,
         .level_possible = !m_2d_screen_mode->value() && !m_extreme_compat_mode->value(),
         .frame_bound_detect = m_autores_frame_bound_detect->value(),
         .tick_delta_us = m_autores_tick_clock.delta_us(),
@@ -9474,6 +9786,12 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
             ImGui::Unindent();
         }
+
+        m_release_replaced_view_states->draw("Release Replaced View States");
+        ImGui::TextWrapped(
+            "Default on. Starting stereo, UEVR re-runs the LocalPlayer's PostInitProperties, which allocates new view states "
+            "over the old ones. The replaced one (the 2D view's) is released a few seconds later with its history buffers. "
+            "Hogwarts Legacy injected after its title came up: ~850 MB of video memory.");
 
         ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
         if (ImGui::TreeNode("Native Stereo Fix")) {

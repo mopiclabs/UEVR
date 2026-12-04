@@ -165,6 +165,7 @@
 #include "BodycamTextureLayout.hpp"
 #include "HellraiserCaptureLayout.hpp"
 #include "BreathedgeInventoryPolicy.hpp"
+#include "SlatePoseHandoffPolicy.hpp"
 #include "Borderlands4Slate.hpp"
 #include "Pre57SlateDiscovery.hpp"
 #include "Pre57SlateCode.hpp"
@@ -23341,7 +23342,9 @@ struct SceneViewExtensionAnalyzer {
         return call_orig();
     }
 
-    static void hook_new_rhi_command(sdk::FRHICommandBase_New* last_command, uint32_t frame_count) {
+    // Returns false when the candidate was rejected and the poses were enqueued directly instead; true when a queued
+    // command carries them (newly hooked, or an already hooked command relabelled or kept).
+    static bool hook_new_rhi_command(sdk::FRHICommandBase_New* last_command, uint32_t frame_count) {
         std::scoped_lock __{vtable_mutex};
 
         auto& vr = VR::get();
@@ -23362,7 +23365,7 @@ struct SceneViewExtensionAnalyzer {
                 "falling back to render-thread poses",
                 rejection_reason != nullptr ? rejection_reason : "unknown");
             runtime->enqueue_render_poses(frame_count);
-            return;
+            return false;
         }
 
         // Whichever one gets called first is the winner winner chicken dinner
@@ -23392,7 +23395,7 @@ struct SceneViewExtensionAnalyzer {
             }
             // The replayed family has not created another command. In particular,
             // do not relabel an already queued command or enqueue its poses twice.
-            return;
+            return true;
         }
         if (preserve_pending_identity) {
             runtime->on_pre_render_render_thread(frame_count);
@@ -23426,11 +23429,12 @@ struct SceneViewExtensionAnalyzer {
                 vr->note_stalker2_transition_stress("duplicate_rhi_command");
             }
 
-            return;
+            return true;
         }
 
         original_vtables[last_command] = *(void***)last_command;
         *(void***)last_command = (void**)new_vtable.data();
+        return true;
     }
 
     static void hook_old_rhi_command(sdk::FRHICommandBase_Old* last_command, uint32_t frame_count) {
@@ -30963,17 +30967,22 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
                 // UE5.1+: the worker got the frame's FRDGBuilder. Carry the poses on the newest command of the immediate
                 // list it refers to, so the RHI thread hands them over between the previous Present and this frame's.
                 if (is_ue5) {
-                    // Once per frame: a second RenderTexture call of the same frame (Dead as Disco renders twice)
-                    // leaves the frame's poses where the first call put them, on a command or enqueued directly.
-                    static uint32_t last_carried_frame = UINT32_MAX;
-                    const auto carried = frame_count + compensation;
-                    if (carried == last_carried_frame) {
+                    // A second RenderTexture call of the same frame (Dead as Disco renders twice) is skipped only when
+                    // a command already carries the frame's poses. Without a command, or when hook_new_rhi_command
+                    // rejects it (it then enqueues directly), every call behaves as before the command path.
+                    static uevr::slate_pose_handoff::State handoff{};
+                    const auto frame = frame_count + compensation;
+                    auto* newest = uevr::slate_pose_handoff::is_carried(handoff, frame)
+                        ? nullptr : slate_rdg_list::newest_command(command_list);
+                    switch (uevr::slate_pose_handoff::decide(handoff, frame, newest != nullptr)) {
+                    case uevr::slate_pose_handoff::Action::Skip:
                         return;
-                    }
-                    last_carried_frame = carried;
-                    if (auto* newest = slate_rdg_list::newest_command(command_list); newest != nullptr) {
-                        SceneViewExtensionAnalyzer::hook_new_rhi_command(newest, carried);
+                    case uevr::slate_pose_handoff::Action::HookCommand:
+                        uevr::slate_pose_handoff::note_hook_result(handoff, frame,
+                            SceneViewExtensionAnalyzer::hook_new_rhi_command(newest, frame));
                         return;
+                    case uevr::slate_pose_handoff::Action::EnqueueDirect:
+                        break;
                     }
                 }
 
@@ -34277,6 +34286,119 @@ void FFakeStereoRenderingHook::pre_get_projection_data(safetyhook::Context& ctx)
     g_hook->post_init_properties(localplayer);
 }
 
+namespace {
+// VR_ReleaseReplacedViewStates. The scene state each LocalPlayer ViewStates entry points at, by index, read through the
+// validated FSceneViewStateReference layout of resolve_ue425_426_view_states (0x28-byte references with a vtable, the
+// state at +8; UE4.25 to 4.27, Hogwarts Legacy among them). Empty where that layout doesn't validate.
+std::vector<uintptr_t> read_localplayer_scene_states(uintptr_t localplayer) {
+    constexpr uint32_t VIEW_STATE_REFERENCE_STRIDE = 0x28;
+
+    std::vector<uintptr_t> states{};
+    const auto snapshot = resolve_ue425_426_view_states(localplayer);
+    if (!snapshot || snapshot->header.count < 1 || snapshot->header.count > 8) {
+        return states;
+    }
+
+    for (int32_t i = 0; i < snapshot->header.count; ++i) {
+        uintptr_t state{};
+        safe_read_value(snapshot->header.data + static_cast<uintptr_t>(i) * VIEW_STATE_REFERENCE_STRIDE + sizeof(uintptr_t), state);
+        states.push_back(state);
+    }
+
+    return states;
+}
+
+// The FSceneViewStateInterface::Destroy override at vtable slot 0 (the interface's first virtual in UE4 and UE5): taken
+// for Destroy only when its straight-line code reaches the virtual scalar deleting destructor with flag 1 (delete this):
+// mov edx, 1 and, within a few instructions, call or jmp through [reg+disp]. Hogwarts Legacy (UE4.27) 0x1443a8550:
+// ... mov edx, 1; mov rcx, rbx; add rsp, 0x40; pop rbx; jmp qword ptr [rax+0xb0].
+bool looks_like_scene_state_destroy(uintptr_t fn) {
+    auto ip = fn;
+    int since_flag = -1;
+
+    for (int n = 0; n < 48; ++n) {
+        if (!is_executable_process_range(ip, 16)) {
+            return false;
+        }
+
+        const auto ix = utility::decode_one(reinterpret_cast<uint8_t*>(ip));
+        if (!ix) {
+            return false;
+        }
+
+        const bool sets_flag_one =
+            ix->Instruction == ND_INS_MOV && ix->OperandsCount >= 2 &&
+            ix->Operands[0].Type == ND_OP_REG && ix->Operands[0].Info.Register.Type == ND_REG_GPR &&
+            ix->Operands[0].Info.Register.Reg == NDR_RDX &&
+            ix->Operands[1].Type == ND_OP_IMM && ix->Operands[1].Info.Immediate.Imm == 1;
+        const bool virtual_call =
+            (ix->Instruction == ND_INS_CALLNI || ix->Instruction == ND_INS_JMPNI) && ix->OperandsCount >= 1 &&
+            ix->Operands[0].Type == ND_OP_MEM && ix->Operands[0].Info.Memory.HasBase &&
+            ix->Operands[0].Info.Memory.HasDisp && ix->Operands[0].Info.Memory.Disp >= 0x10 &&
+            ix->Operands[0].Info.Memory.Disp < 0x1000;
+
+        if (sets_flag_one) {
+            since_flag = 0;
+        } else if (since_flag >= 0) {
+            ++since_flag;
+        }
+
+        if (virtual_call && since_flag >= 0 && since_flag <= 6) {
+            return true;
+        }
+
+        if (ix->Instruction == ND_INS_RETN || ix->Instruction == ND_INS_INT3 ||
+            ix->Instruction == ND_INS_JMPNI || ix->Instruction == ND_INS_JMPNR)
+        {
+            return false;
+        }
+
+        ip += ix->Length;
+    }
+
+    return false;
+}
+} // namespace
+
+void FFakeStereoRenderingHook::release_replaced_view_states() {
+    // Called on the game thread before each engine tick. A replaced state is destroyed once 2 s and 30 ticks have passed
+    // since the replay (so no frame in flight still uses it) and it has not been rendered since: the replay clears
+    // known_scene_states, and the FSceneView constructor adds every state it renders with again.
+    std::scoped_lock _{m_replaced_view_states_mtx};
+    if (m_replaced_view_states.empty()) {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(m_replaced_view_states, [&](ReplacedViewState& replaced) {
+        if (++replaced.ticks < 30 || now - replaced.replaced_at < std::chrono::seconds(2)) {
+            return false;
+        }
+
+        if (m_sceneview_data.known_scene_states.contains(reinterpret_cast<sdk::FSceneViewStateInterface*>(replaced.state))) {
+            SPDLOG_INFO("[PostInitProperties] Scene state {:x} (replaced in ViewStates[{}]) is still rendered; kept",
+                replaced.state, replaced.index);
+            return true;
+        }
+
+        uintptr_t vtable{};
+        uintptr_t destroy{};
+        if (!safe_read_value(replaced.state, vtable) || vtable != replaced.vtable ||
+            !safe_read_value(vtable, destroy) || destroy != replaced.destroy ||
+            !is_executable_process_range(destroy, 16))
+        {
+            SPDLOG_WARN("[PostInitProperties] Scene state {:x} (replaced in ViewStates[{}]) changed before its release (vtable {:x}); kept",
+                replaced.state, replaced.index, vtable);
+            return true;
+        }
+
+        reinterpret_cast<void (*)(uintptr_t)>(destroy)(replaced.state);
+        SPDLOG_INFO("[PostInitProperties] Released scene state {:x}, replaced in ViewStates[{}] by the replay (Destroy {:x})",
+            replaced.state, replaced.index, destroy);
+        return true;
+    });
+}
+
 void FFakeStereoRenderingHook::post_init_properties(uintptr_t localplayer) {
     if (uevr::nascar::is_target()) { return; }
     if (uses_lazy_localplayer_viewstates()) {
@@ -34793,6 +34915,12 @@ void FFakeStereoRenderingHook::post_init_properties(uintptr_t localplayer) {
                 s_other_thread_exceptions.exchange(0, std::memory_order_relaxed));
         }};
 
+        // The replay allocates every ViewStates entry, also those that already hold a state (FSceneViewStateReference::
+        // Allocate assumes an empty slot: check(!Reference), not in shipping builds), so the 2D view's state is
+        // overwritten without Destroy and keeps its history buffers. Hogwarts Legacy injected after its title came up:
+        // ~850 MB (5760x3240 temporal history pair, DLSS buffers). VR_ReleaseReplacedViewStates releases it later.
+        const auto scene_states_before_replay = read_localplayer_scene_states(localplayer);
+
         {
             m_sceneview_data.inside_post_init_properties = true;
             utility::ScopeGuard leave_post_init{[&]() {
@@ -34802,6 +34930,48 @@ void FFakeStereoRenderingHook::post_init_properties(uintptr_t localplayer) {
         }
 
         SPDLOG_INFO("PostInitProperties called!");
+
+        if (!scene_states_before_replay.empty()) {
+            const auto scene_states_after_replay = read_localplayer_scene_states(localplayer);
+            const auto release = VR::get()->is_release_replaced_view_states_enabled();
+
+            for (size_t i = 0; i < scene_states_before_replay.size() && i < scene_states_after_replay.size(); ++i) {
+                const auto old_state = scene_states_before_replay[i];
+                const auto new_state = scene_states_after_replay[i];
+                if (old_state == 0 || new_state == 0 || old_state == new_state ||
+                    std::find(scene_states_after_replay.begin(), scene_states_after_replay.end(), old_state) != scene_states_after_replay.end())
+                {
+                    continue;
+                }
+
+                uintptr_t old_vtable{};
+                uintptr_t new_vtable{};
+                uintptr_t destroy{};
+                const bool same_class =
+                    safe_read_value(old_state, old_vtable) && safe_read_value(new_state, new_vtable) &&
+                    old_vtable != 0 && old_vtable == new_vtable &&
+                    ghosting_is_valid_scene_state(reinterpret_cast<sdk::FSceneViewStateInterface*>(old_state));
+                const bool destroy_found = same_class && safe_read_value(old_vtable, destroy) && looks_like_scene_state_destroy(destroy);
+
+                if (!release || !destroy_found) {
+                    SPDLOG_INFO("[PostInitProperties] The replay replaced scene state {:x} with {:x} in ViewStates[{}]; kept ({})",
+                        old_state, new_state, i,
+                        !release ? "VR_ReleaseReplacedViewStates off" : !same_class ? "not the same scene state class" : "no Destroy recognized at vtable slot 0");
+                    continue;
+                }
+
+                std::scoped_lock _{m_replaced_view_states_mtx};
+                m_replaced_view_states.push_back(ReplacedViewState{
+                    .state = old_state,
+                    .vtable = old_vtable,
+                    .destroy = destroy,
+                    .index = static_cast<int32_t>(i),
+                    .replaced_at = std::chrono::steady_clock::now(),
+                });
+                SPDLOG_INFO("[PostInitProperties] The replay replaced scene state {:x} with {:x} in ViewStates[{}]; releasing it once it goes unrendered",
+                    old_state, new_state, i);
+            }
+        }
 
         if (ue425_426_post_init) {
             LegacyLocalPlayerViewStatesSnapshot post_bootstrap_view_states{};
@@ -40231,7 +40401,8 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
                 }
             }};
 
-            utility::ShemuContext ctx{*module_within};
+            auto ctx_holder = sdk::make_module_shemu_context(*module_within); // lazily zeroed, same context (sdk/Utility.hpp)
+            auto& ctx = *ctx_holder->emu;
             ctx.ctx->Registers.RegRip = (ND_UINT64)g_hook->m_slate_thread_hook.target_address();
             ctx.ctx->Registers.RegRcx = (ND_UINT64)renderer;
             ctx.ctx->Registers.RegRdx = (ND_UINT64)a2;
@@ -41672,7 +41843,8 @@ bool VRRenderTargetManager_Base::need_reallocate_view_target(const sdk::FViewpor
         if (ret_addr) {
             SPDLOG_INFO("Found return address: {:x}", *ret_addr);
 
-            utility::ShemuContext ctx{*module_within};
+            auto ctx_holder = sdk::make_module_shemu_context(*module_within); // lazily zeroed, same context (sdk/Utility.hpp)
+            auto& ctx = *ctx_holder->emu;
             ctx.ctx->Registers.RegRip = *ret_addr;
             ctx.ctx->Registers.RegRax = 1; // As if we're returning true from this function.
 
@@ -46821,7 +46993,8 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
         // Previously, we were using just straight linear disassembly to do this, and it mostly worked
         // but in one game, there was an unconditional branch after the call instead of flowing
         // directly into the next instruction.
-        auto emu = utility::ShemuContext{*utility::get_module_within(return_address)};
+        auto emu_holder = sdk::make_module_shemu_context(*utility::get_module_within(return_address)); // lazily zeroed, same context (sdk/Utility.hpp)
+        auto& emu = *emu_holder->emu;
 
         emu.ctx->Registers.RegRax = 0;
         emu.ctx->Registers.RegRip = (ND_UINT64)return_address;
