@@ -154,6 +154,8 @@ check("checkpoint_margin: default 8 as a plain number without a shift",
 check("checkpoint_margin: a checkpoint's own margin wins over the shift",
       gamepilot.checkpoint_margin({"margin": 48}, 40) == 48 and gamepilot.checkpoint_margin({"margin": 8}, 40) == 8)
 check("checkpoint_margin: shift 40 -> 48 sideways, 8 up/down", gamepilot.checkpoint_margin({}, 40) == (48, 8))
+check("checkpoint_margin: a highlight checkpoint is never widened",
+      gamepilot.checkpoint_margin({"mode": "highlight"}, 40) == 8)
 
 # --- where the shift comes from
 on_env = {"MOPIC_AUTOCONV_GUARD": "on", "MOPIC_MODE": "sbs"}

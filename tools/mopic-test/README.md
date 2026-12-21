@@ -381,6 +381,13 @@ sideways (48 left/right, still 8 up/down; scaled with `max_width`, 40 at 1280). 
   error there means no shift, never a failed run. The read opens the service with the least access that does it
   (query-limited + VM read, same user, no debug privilege). It is the fallback: a runner that knows the service's
   settings should pass `-UiShift 40` (or `0`) itself, and then the pilot never looks at the service.
+- Not widened: `"mode": "highlight"` checkpoints (menu cursors; their colour test with the loose shape gate
+  matched other menus' items 30-50 px away), and any checkpoint with its own `"margin"`. A checkpoint whose element
+  also sits on another screen a little further sideways gets `"margin": 8` to keep today's search: a sweep of the
+  December pilot screenshots at `--ui-shift 40` found Wukong's load dialog matching `new_round` (0.89, 35 px; the
+  route checks `"if": "new_round"` right after it), the new-round dialog matching `quit_confirm` (0.81, 27 px) and
+  Stray's main menu matching `pause_menu` (its ENTER hint, 0.98, 16 px); those are pinned in their recipes. Run the
+  matrix with `--ui-shift 40` after adding or re-recording a checkpoint.
 - First that applies: a checkpoint's own `"margin"` (as written, never widened); `run --ui-shift N`
   (`run-test -UiShift N`; `0` = never); the recipe's `"ui_shift": N`; the service.
 - With the guard off nothing changes: the same scores and the same pilot.log as before. With it on, pilot.log gets a

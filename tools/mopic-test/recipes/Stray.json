@@ -10,7 +10,7 @@
     "save_select": {"image": "save_select.png", "region": [564, 110, 154, 30], "threshold": 0.8},
     "slot1_selected": {"image": "slot1_selected.png", "region": [106, 238, 338, 194], "threshold": 0.8},
     "slot_continue_selected": {"image": "slot_continue_selected.png", "region": [244, 488, 60, 32], "threshold": 0.8},
-    "pause_menu": {"image": "pause_menu.png", "region": [1052, 670, 55, 28], "threshold": 0.8},
+    "pause_menu": {"image": "pause_menu.png", "region": [1052, 670, 55, 28], "threshold": 0.8, "margin": 8},
     "pause_resume_selected": {"image": "pause_resume_selected.png", "region": [655, 244, 2, 14], "threshold": 0.8, "mode": "highlight", "margin": 2},
     "pause_resume3_selected": {"image": "pause_resume3_selected.png", "region": [655, 271, 2, 14], "threshold": 0.8, "mode": "highlight", "margin": 2},
     "pause_exit_selected": {"image": "pause_exit_selected.png", "region": [664, 437, 2, 14], "threshold": 0.8, "mode": "highlight", "margin": 2},

@@ -763,10 +763,11 @@ SERVICE_EXES = ("monado-service.exe", "mopic-openxr-service.exe")
 
 def checkpoint_margin(cp, ui_shift=0):
     """A checkpoint's search margin: its own "margin" when it has one (a per-recipe value always wins), else the
-    default, widened sideways by ui_shift (then (x, y))."""
+    default, widened sideways by ui_shift (then (x, y)). Never a highlight checkpoint: its colour test with the
+    loose shape gate (0.4) matched other menus' items 30-50 px away in the 12-21 sweep of stored screenshots."""
     if "margin" in cp:
         return cp["margin"]
-    if not ui_shift:
+    if not ui_shift or cp.get("mode", "shape") == "highlight":
         return DEFAULT_MARGIN
     return (DEFAULT_MARGIN + ui_shift, DEFAULT_MARGIN)
 

@@ -15,7 +15,7 @@
     "slot3_continue_selected": {"image": "slot3_continue_selected.png", "region": [974, 488, 60, 32], "threshold": 0.8},
     "slot3_chapters_selected": {"image": "slot3_chapters_selected.png", "region": [980, 527, 48, 20], "threshold": 0.8, "mode": "highlight"},
     "dialog_band": {"image": "dialog_band.png", "region": [80, 300, 200, 40], "threshold": 0.8},
-    "pause_menu": {"image": "pause_menu.png", "region": [1052, 670, 55, 28], "threshold": 0.8},
+    "pause_menu": {"image": "pause_menu.png", "region": [1052, 670, 55, 28], "threshold": 0.8, "margin": 8},
     "pause_exit_selected": {"image": "pause_exit_selected.png", "region": [664, 437, 2, 14], "threshold": 0.8, "mode": "highlight", "margin": 2},
     "to_menu_confirm": {"image": "to_menu_confirm.png", "region": [536, 286, 210, 66], "threshold": 0.8},
     "yes_selected": {"image": "yes_selected.png", "region": [666, 376, 50, 40], "threshold": 0.8},

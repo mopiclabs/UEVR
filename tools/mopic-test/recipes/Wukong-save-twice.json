@@ -96,7 +96,8 @@
         300,
         30
       ],
-      "threshold": 0.8
+      "threshold": 0.8,
+      "margin": 8
     },
     "cancel_hover": {
       "image": "cancel_hover.png",
@@ -157,7 +158,8 @@
         248,
         30
       ],
-      "threshold": 0.8
+      "threshold": 0.8,
+      "margin": 8
     },
     "quit_confirm_unsaved": {
       "image": "quit_confirm_unsaved.png",
