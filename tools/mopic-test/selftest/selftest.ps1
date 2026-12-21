@@ -977,6 +977,15 @@ $pyOut | Where-Object { $_ -notlike "ok *" } | ForEach-Object { Write-Host "  $_
 $pyOk = @($pyOut | Where-Object { $_ -like "ok *" }).Count
 Check "recipe lint ($pyOk checks passed)" ($LASTEXITCODE -eq 0 -and $pyOk -gt 0)
 
+Write-Host "== 7a2. small screen changes: UI shift margins, look on a miss (selftest_robust.py)"
+& { $ErrorActionPreference = "Continue"; & $Py -W error -m py_compile (Join-Path $Here "selftest_robust.py") 2>&1 | ForEach-Object { Write-Host "      $_" } }
+Check "py_compile selftest_robust.py (warnings as errors)" ($LASTEXITCODE -eq 0)
+$pyOut = @(& { $ErrorActionPreference = "Continue"; & $Py (Join-Path $Here "selftest_robust.py") (Join-Path $Work "robust") 2>&1 | ForEach-Object { "$_" } })
+# (the stubbed pilot logs its steps to stdout too: only the failures)
+$pyOut | Where-Object { $_ -like "FAIL*" -or $_ -like "Traceback*" -or $_ -match "Error" } | ForEach-Object { Write-Host "  $_" }
+$pyOk = @($pyOut | Where-Object { $_ -like "ok *" }).Count
+Check "UI shift / look-on-miss self-test ($pyOk checks passed)" ($LASTEXITCODE -eq 0 -and $pyOk -gt 0)
+
 Write-Host "== 7b. frame rate: gamepilot's measured segments, perfreport.py on synthetic runs"
 foreach ($f in @((Join-Path $Tools "perfreport.py"), (Join-Path $Here "selftest_perf.py"))) {
     & { $ErrorActionPreference = "Continue"; & $Py -W error -m py_compile $f 2>&1 | ForEach-Object { Write-Host "      $_" } }
