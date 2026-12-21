@@ -377,7 +377,10 @@ sideways (48 left/right, still 8 up/down; scaled with `max_width`, 40 at 1280). 
   `mopic-openxr-service.exe` and reads that process's own environment (whoever started it: runexp's `svc_env`, a
   hand start, the Hub). `MOPIC_AUTOCONV_GUARD` set and not `off` (`on`, a preset name), or a
   `MOPIC_AUTOCONV_GUARD_FILE`, counts as on; `MOPIC_AUTOCONV_UI_FOLLOW` is logged. A service started after the
-  pilot is picked up at the next such step. An environment it can't read counts as off (pilot.log says so).
+  pilot is picked up at the next such step. An environment it can't read counts as off (pilot.log says so); any
+  error there means no shift, never a failed run. The read opens the service with the least access that does it
+  (query-limited + VM read, same user, no debug privilege). It is the fallback: a runner that knows the service's
+  settings should pass `-UiShift 40` (or `0`) itself, and then the pilot never looks at the service.
 - First that applies: a checkpoint's own `"margin"` (as written, never widened); `run --ui-shift N`
   (`run-test -UiShift N`; `0` = never); the recipe's `"ui_shift": N`; the service.
 - With the guard off nothing changes: the same scores and the same pilot.log as before. With it on, pilot.log gets a

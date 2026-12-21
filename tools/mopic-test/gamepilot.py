@@ -813,11 +813,20 @@ class _PBI(ctypes.Structure):
 
 def process_environment(pid):
     """Another 64-bit process's environment block as a dict (its PEB's process parameters), None when it can't be
-    read (no access, 32-bit, gone). Read-only: PROCESS_QUERY_INFORMATION | PROCESS_VM_READ."""
+    read for any reason (no access, 32-bit, gone, an unexpected layout): never raises. The least access that does it
+    (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, read-only), only for a process of the same user, no
+    debug privilege. Only the fallback source of the UI shift (ui_shift_for)."""
+    try:
+        return _process_environment(pid)
+    except Exception:  # noqa: BLE001 - fail soft: no environment = no automatic shift
+        return None
+
+
+def _process_environment(pid):
     if ctypes.sizeof(ctypes.c_void_p) != 8:
         return None
     ntdll = ctypes.WinDLL("ntdll")
-    h = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x0010, False, pid)  # | PROCESS_VM_READ
     if not h:
         return None
     try:
@@ -1300,12 +1309,18 @@ class Pilot:
         if self.ui_shift_cli is not None or self.recipe.get("ui_shift") is not None:
             shift, source = ui_shift_for(self.ui_shift_cli, self.recipe, [], self.max_width)
         else:
-            key = tuple(sorted((pid, name) for pid, name in processes() if name in SERVICE_EXES))
-            if key == self.services_key:
-                return
-            self.services_key = key
-            services = [(pid, name, process_environment(pid)) for pid, name in key]
-            shift, source = ui_shift_for(None, self.recipe, services, self.max_width)
+            # the fallback: the running service's own environment (runners can pass --ui-shift / -UiShift instead,
+            # which needs no look at another process). Any error here = no shift, never a failed run.
+            try:
+                key = tuple(sorted((pid, name) for pid, name in processes() if name in SERVICE_EXES))
+                if key == self.services_key:
+                    return
+                self.services_key = key
+                services = [(pid, name, process_environment(pid)) for pid, name in key]
+                shift, source = ui_shift_for(None, self.recipe, services, self.max_width)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"  ui shift: service lookup failed ({e!r}); no shift")
+                services, shift, source = [], 0, ""
             unread = [f"{name} pid {pid}" for pid, name, env in services if env is None]
             if unread and not shift:
                 self.log(f"  ui shift: could not read the environment of {', '.join(unread)}; no shift")

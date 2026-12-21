@@ -197,6 +197,16 @@ finally:
     child.kill()
     child.wait()
 check("process_environment of a pid that is gone: None", gamepilot.process_environment(child.pid) is None)
+real_read = gamepilot._process_environment
+
+
+def broken(pid):
+    raise OSError("layout")
+
+
+gamepilot._process_environment = broken
+check("process_environment fails soft: an error inside = None", gamepilot.process_environment(os.getpid()) is None)
+gamepilot._process_environment = real_read
 
 # --- stubbed pilot: fake screens and keys
 gamepilot.find_window = lambda proc: 1
