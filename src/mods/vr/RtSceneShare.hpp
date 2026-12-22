@@ -348,7 +348,11 @@ inline void guarded_set_hit_groups(void* ctx, uintptr_t scene, uintptr_t pipelin
         if (it != g.instances.end()) {
             const auto instances = it->second;
             const bool past_end = max_instance >= instances;
+            const bool was_trusted = g.trust.trusted();
             const bool trusted = g.trust.note(past_end);
+            if (trusted && !was_trusted) {
+                SPDLOG_INFO("[RtGuard] Active: {} hit group lists had every instance in their ray tracing scene", rt_guard::Trust::kOrdinaryLists);
+            }
             ++g.recent.lists;
             if (past_end) {
                 ++g.recent.lists_past_end;
