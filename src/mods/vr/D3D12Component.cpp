@@ -43,6 +43,7 @@
 #include "DispatchMovie.hpp"
 #include "DispatchMovieD3D12.hpp"
 #include "DispatchMovieOpenXR.hpp"
+#include "HudCutoutPerEye.hpp"
 
 //#define AFR_DEPTH_TEMP_DISABLED
 
@@ -4191,12 +4192,25 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                             1,
                             "[UE5.8][SlateUI] skipping OpenXR UI layer copy this frame because no converted UI texture is available");
                     } else {
-                        m_openxr.copy(
-                            (uint32_t)runtimes::OpenXR::SwapchainIndex::UI,
-                            ui_submit_texture,
-                            draw_2d_view,
-                            clear_rt,
-                            ENGINE_SRC_COLOR);
+                        // VR_GameHUDCharacterCutouts "Cut out for each eye" (mods/vr/HudCutoutPerEye.hpp): two UI copies,
+                        // each cut where that eye sees a fighter, submitted below as left / right eye quads. Any frame
+                        // it cannot cut gets the usual single copy.
+                        ID3D12Resource* per_eye_left{};
+                        ID3D12Resource* per_eye_right{};
+
+                        if (hud_cutout_per_eye::mode_on() &&
+                            hud_cutout_per_eye::render(g_framework->get_d3d12_hook()->get_command_queue(), ui_submit_texture,
+                                &per_eye_left, &per_eye_right)) {
+                            m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::UI, per_eye_left, draw_2d_view, clear_rt, ENGINE_SRC_COLOR);
+                            m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT, per_eye_right, draw_2d_view, clear_rt, ENGINE_SRC_COLOR);
+                        } else {
+                            m_openxr.copy(
+                                (uint32_t)runtimes::OpenXR::SwapchainIndex::UI,
+                                ui_submit_texture,
+                                draw_2d_view,
+                                clear_rt,
+                                ENGINE_SRC_COLOR);
+                        }
                         ue58_converted_ui_copied = ue58_ui_uses_shader_conversion;
                     }
 
@@ -4812,6 +4826,20 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         left_layer.has_value(),
                         right_layer.has_value(),
                         quad_layers.size());
+                }
+            } else if (!suppress_ui_copy && hud_cutout_per_eye::frame() &&
+                m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI) &&
+                m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT)) {
+                // VR_GameHUDCharacterCutouts "Cut out for each eye": this frame's two cut UI copies as left / right eye quads
+                const auto left_layer = openxr_overlay.generate_slate_layer(runtimes::OpenXR::SwapchainIndex::UI, XrEyeVisibility::XR_EYE_VISIBILITY_LEFT, ui_pose_basis_ptr);
+                const auto right_layer = openxr_overlay.generate_slate_layer(runtimes::OpenXR::SwapchainIndex::UI_RIGHT, XrEyeVisibility::XR_EYE_VISIBILITY_RIGHT, ui_pose_basis_ptr);
+
+                if (left_layer) {
+                    quad_layers.push_back((XrCompositionLayerBaseHeader*)&left_layer->get());
+                }
+
+                if (right_layer) {
+                    quad_layers.push_back((XrCompositionLayerBaseHeader*)&right_layer->get());
                 }
             } else if (!suppress_ui_copy && m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI)) {
                 const auto slate_layer = openxr_overlay.generate_slate_layer(runtimes::OpenXR::SwapchainIndex::UI, XrEyeVisibility::XR_EYE_VISIBILITY_BOTH, ui_pose_basis_ptr);

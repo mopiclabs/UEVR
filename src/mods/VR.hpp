@@ -773,6 +773,26 @@ public:
         return m_mopic_force_windowed_fullscreen->value() && openxr != nullptr && openxr->is_mopic_display;
     }
 
+    // VR_GameHUDCharacterCutouts: 0 Hide in VR, 2 Game's own, 3 Cut out for each eye (default); what CVarManager does
+    // with a game's own HUD character cut-outs while VR renders in stereo (see
+    // CVarManager::enforce_game_hud_character_cutouts). 1 was "Fit to one eye" (removed): a stored 1 is read as 3, its
+    // successor, which itself falls back to Hide wherever it cannot cut; any other number reads as Hide.
+    enum class HudCutoutMode : int32_t { HIDE = 0, GAME = 2, PER_EYE = 3 };
+    static int32_t normalise_hud_cutout_value(int32_t value) {
+        return value == 1 ? 3 : (value == 0 || value == 2 || value == 3) ? value : 0;
+    }
+    HudCutoutMode get_game_hud_cutout_mode() const {
+        return (HudCutoutMode)normalise_hud_cutout_value(m_game_hud_character_cutouts->value());
+    }
+    // A Mopic XR session: the only runtime whose UI quad size "Cut out for each eye" knows (HudCutoutPerEye.hpp).
+    bool is_mopic_session() const {
+        const auto openxr = m_openxr.get();
+        return openxr != nullptr && get_runtime() != nullptr && get_runtime()->is_openxr() && openxr->is_mopic_display;
+    }
+    bool is_rendering_stereo_for_hud() const {
+        return is_hmd_active() && !is_using_2d_screen();
+    }
+
     // VR_SubmitOncePerEngineFrame (default on): see should_skip_duplicate_present().
     bool is_submit_once_per_engine_frame_enabled() const {
         return m_submit_once_per_engine_frame->value();
@@ -1806,6 +1826,60 @@ private:
     // VR_AutoRes back on after the user turned it off).
     const ModInt32::Ptr m_mopic_config_version{ ModInt32::create("Mopic_ConfigVersion", 4, true) };
     const ModToggle::Ptr m_mopic_force_windowed_fullscreen{ ModToggle::create(generate_name("MopicForceWindowedFullscreen"), true) };
+    // VR_GameHUDCharacterCutouts' combo: the list shows Hide / Cut out for each eye / Game's own, while the stored number
+    // keeps its meaning across builds (0 / 3 / 2; see normalise_hud_cutout_value for the removed 1), so configs, the
+    // harness and plugins that set 0, 2 or 3 are unchanged. ModCombo stores the list index, hence the mapping.
+    class HudCutoutCombo : public ModCombo {
+    public:
+        static constexpr std::array<int32_t, 3> VALUES{0, 3, 2};  // list position -> stored number
+
+        explicit HudCutoutCombo(std::string_view config_name)
+            : ModCombo{config_name, {"Hide in VR", "Cut out for each eye", "Game's own"}, 3} {}  // the default, as a stored number
+
+        bool draw(std::string_view name) override {
+            if (!should_draw_option()) {
+                return false;
+            }
+
+            int32_t index = index_of(m_value);
+            ImGui::PushID(this);
+            const auto ret = ImGui::Combo(name.data(), &index, m_options.data(), static_cast<int32_t>(m_options.size()));
+            context_menu_logic();
+            ImGui::PopID();
+
+            if (ret) {
+                m_value = VALUES[std::clamp<int32_t>(index, 0, (int32_t)VALUES.size() - 1)];
+            }
+
+            return ret;
+        }
+
+        void draw_value(std::string_view name) override {
+            if (should_draw_option()) {
+                ImGui::Text("%s: %s", name.data(), m_options[index_of(m_value)]);
+            }
+        }
+
+        // ModCombo's own load clamps to the list size (it would turn 3 into 2): load the number, then map it
+        void config_load(const utility::Config& cfg, bool set_defaults) override {
+            ModValue<int32_t>::config_load(cfg, set_defaults);
+            m_value = normalise_hud_cutout_value(m_value);
+        }
+
+    private:
+        static int32_t index_of(int32_t value) {
+            const auto v = normalise_hud_cutout_value(value);
+
+            for (size_t i = 0; i < VALUES.size(); ++i) {
+                if (VALUES[i] == v) {
+                    return (int32_t)i;
+                }
+            }
+
+            return 0;
+        }
+    };
+    const ModCombo::Ptr m_game_hud_character_cutouts{ std::make_unique<HudCutoutCombo>(generate_name("GameHUDCharacterCutouts")) };
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), true) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
@@ -2173,6 +2247,7 @@ public:
             *m_release_replaced_view_states,
             *m_mopic_config_version,
             *m_mopic_force_windowed_fullscreen,
+            *m_game_hud_character_cutouts,
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,

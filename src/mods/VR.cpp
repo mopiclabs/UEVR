@@ -10507,6 +10507,16 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 "which switches the Mopic monitor's display mode on every focus change and screen load. UEVR writes no "
                 "file, but a game that saves its settings on exit then keeps windowed fullscreen. Turning it off stops "
                 "the guard; a mode it already set stays until the game restarts.");
+            m_game_hud_character_cutouts->draw("Game's HUD Character Cut-outs");
+            ImGui::TextWrapped(
+                "TEKKEN 8 cuts its HUD where a fighter stands in front of it by reading the scene's custom stencil in "
+                "screen space (polaris.UICharacterPriority). In VR that stencil is one eye's, sized for the eye rather "
+                "than for the UI, so the holes land in the wrong place. Hide in VR: the game's switch is held at 0 while "
+                "VR renders in stereo. Cut out for each eye (default; D3D12 and Mopic XR, otherwise the same as Hide): each "
+                "eye gets its own copy of the HUD, cut where that eye sees a fighter in front of the elements the game "
+                "marks; a frame it cannot cut shows the HUD whole, and anything it cannot recognise hides the cut-outs for "
+                "the session. Game's own: "
+                "unchanged.");
             m_compatibility_ahud->draw("AHUD UI Compatibility");
             m_compatibility_skip_uobjectarray_init->draw("Skip UObjectArray Init");
             m_compatibility_skip_pip->draw("Skip PostInitProperties");

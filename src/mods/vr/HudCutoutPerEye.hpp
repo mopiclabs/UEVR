@@ -1,0 +1,81 @@
+#pragma once
+
+// HUD character cut-outs "Cut out for each eye" (VR_GameHUDCharacterCutouts 3; TEKKEN 8, which has
+// polaris.UICharacterPriority). The game cuts its HUD where the custom stencil shows a fighter, for the elements it
+// marks. In VR the stencil is one eye's and the HUD is one quad seen by both eyes, so a single cut is right for at most
+// one eye. Here each eye gets its own copy of the UI, cut where THAT eye sees a fighter and only inside the elements the
+// game marked this frame:
+//  1. the game's own cut is turned off by clearing the stencil plane it reads while the HUD's list runs: at
+//     ExecuteCommandLists, the only place where the order the GPU runs the lists in (and so the target and its state) is
+//     known, a list with marked HUD draws is submitted between two of ours, which save and clear the plane and put it back.
+//     No other list sees the cleared stencil; other work inside that list does (counted in the log).
+//     polaris.UICharacterPriority stays as the game set it (so its per-element marks stay). A list whose target or state
+//     is not known, or that uses the target itself, is submitted as it is: that frame shows the game's own cut. Only
+//     marked elements for many frames in a row with no clear hide the cut-outs for the session (scan::own_cut_on());
+//  2. the marked elements' rectangles are built on the GPU at each Slate list's Close (HudCutoutSlateScan.hpp);
+//  3. each eye's custom stencil is copied (stencil plane only) right behind the game's own copy of that eye's custom depth
+//     target, in the game's list. The eye pair is identified per frame: right = the target the Slate pass reads (its
+//     stencil plane goes DEPTH_WRITE -> shader resource), left = the only other copied target of the same size with
+//     custom depth drawn that frame; anything else (none, two or more, size change) is not a pair;
+//  4. at present, one pass per eye writes that eye's UI copy, cleared where its stencil (through its mapping HUD uv ->
+//     eye uv, from the UI quad as composited and that eye's view) shows a fighter inside a marked rectangle; the two
+//     copies go to the UI / UI_RIGHT swapchains and are submitted as left / right eye quads.
+//
+// Any frame without everything in place (no pair, a split or incomplete Slate frame, no mapping yet, the pass not built
+// yet, a size or format change, AutoRes changing the eye size) is not cut: the single UI copy is submitted as usual and
+// the HUD is whole (as "Hide"). Conditions that make that permanent hide the cut-outs for the session (session_ok()).
+// Every cause has one counter; one log line every 10 s while the mode is on.
+//
+// ASSUMPTION (TEKKEN at its default UI settings): the Mopic XR runtime shows the game's UI quad at
+// QUAD_FIT_K x the size UEVR submits; the mapping uses that factor (the app is not told it).
+
+#include <cstdint>
+
+#include <d3d12.h>
+
+namespace hud_cutout_per_eye {
+constexpr float QUAD_FIT_K = 0.648f;
+
+// Game thread (CVarManager, every 0.5 s): whether the mode is on now. The first time it turns on, the command list hooks
+// it needs are installed (never before: other games and modes pay nothing).
+void set_mode(bool on);
+bool mode_on();
+
+// False once something makes the mode unusable for the session (hooks, latch, the pass could not be made); the caller
+// then hides the cut-outs. `why` gets a short reason.
+bool session_ok(const char** why = nullptr);
+
+// DllMain, DLL_PROCESS_DETACH through ExitProcess (the game quit cleanly): a crash latch still armed for this build
+// becomes "quit", so a clean quit before the latch cleared is not taken for a crash. Lock-free (loader lock held).
+void on_process_exit();
+
+// The process is TEKKEN 8's (full game and demo both run Polaris-Win64-Shipping.exe), decided once from the exe name
+// (logged once). Outside it D3D12Hook skips every call below and set_mode(true) fails the session (the cut-outs are
+// hidden), so other games pay one static bool per hooked call. CVarManager's polaris.UICharacterPriority handling is not
+// gated (it needs the variable, which only TEKKEN has).
+bool in_game();
+
+// D3D12 hooks, fed only in_game() (cheap): pipeline creation (custom depth pipelines, Slate flag pixel shaders, every pipeline
+// made after injection), depth-stencil views.
+void on_graphics_pso_created(ID3D12PipelineState* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc);
+void on_stream_pso_created(ID3D12PipelineState* pso, const D3D12_PIPELINE_STATE_STREAM_DESC* desc);
+void on_dsv_created(ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle);
+// Render target views, to tell the UI target's apart.
+void on_rtv_created(ID3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle);
+// While the mode is on: SetPipelineState with the game's pipeline, and the game's submissions.
+void on_pso_bound(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso);
+// The game's submissions, while the mode is on: submits the lists itself through `original`, ours around the HUD's.
+using ExecuteFn = void(WINAPI*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+void execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, ExecuteFn original);
+
+// Overlay (present thread, the UI quad's generation): the quad as submitted and both eyes' views in the quad's space.
+void note_quad_and_views(const float quad_pos[3], const float quad_rot[4], float quad_w, float quad_h,
+    const float left_pos[3], const float left_rot[4], const float left_fov[4],
+    const float right_pos[3], const float right_rot[4], const float right_fov[4]);
+
+// Present thread, UEVR's UI copy (UI render target in NPSR|PSR): renders the two eye copies on UEVR's own list on the
+// game's queue. True: *left / *right are ready (NPSR|PSR) for the UI / UI_RIGHT copies and the frame is submitted as
+// left / right eye quads (frame()). False: the caller does the usual single UI copy (uncut).
+bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left, ID3D12Resource** right);
+bool frame();
+}

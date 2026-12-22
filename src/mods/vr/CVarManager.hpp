@@ -409,6 +409,15 @@ private:
     AutoResCVar m_autores_taa_upsampling{L"r.TemporalAA.Upsampling", true};
     AutoResDlssMode m_autores_dlss_mode{};
 
+    // VR_GameHUDCharacterCutouts: see enforce_game_hud_character_cutouts().
+    void enforce_game_hud_character_cutouts(sdk::UGameEngine* engine);
+    std::chrono::steady_clock::time_point m_next_hud_cutout_check{};
+    std::optional<int32_t> m_hud_cutout_original{}; // the game's value while UEVR holds it at 0
+    uint32_t m_hud_cutout_sets{0};
+    bool m_hud_cutout_unrecognised_logged{false};
+    std::chrono::steady_clock::time_point m_hud_cutout_unrecognised_since{};
+    const char* m_hud_cutout_per_eye_off_why{nullptr}; // "Cut out for each eye" hidden for the session: the first cause
+
     // VR_MopicForceWindowedFullscreen: see enforce_mopic_windowed_fullscreen().
     void enforce_mopic_windowed_fullscreen(sdk::UGameEngine* engine);
     std::chrono::steady_clock::time_point m_next_mopic_fullscreen_check{};

@@ -23,6 +23,8 @@
 #include "../VR.hpp"
 
 #include "CVarManager.hpp"
+#include "HudCutoutPerEye.hpp"
+#include "HudCutoutSlateScan.hpp"
 #include "SatisfactoryRuntime.hpp"
 #include "mods/VR.hpp"
 #include "utility/ImGui.hpp"
@@ -1031,6 +1033,7 @@ void CVarManager::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     }
 
     enforce_mopic_windowed_fullscreen(engine);
+    enforce_game_hud_character_cutouts(engine);
     enforce_native_stereo_fix_cvars();
     process_autores(engine);
 }
@@ -1181,6 +1184,149 @@ void CVarManager::enforce_native_stereo_fix_cvars() {
         } catch (...) {
             SPDLOG_WARN("{} reading or setting {} threw", held.tag, utility::narrow(name));
         }
+    }
+}
+
+// VR_GameHUDCharacterCutouts (0 Hide in VR; 2 Game's own; 3 Cut out for each eye, default; a stored 1, the removed
+// "Fit to one eye", reads as 3: VR::normalise_hud_cutout_value). TEKKEN 8 (UE 5.2.1) cuts its HUD
+// where a fighter overlaps it: its Slate pixel
+// shaders read the scene's custom stencil (fighters write 1 / 2) at ((ui uv * WindowXY) - OffsetXY) * ViewportScale and
+// discard the HUD pixel where it is not 0; `polaris.UICharacterPriority` (1 by default) turns that on. In VR the stencil
+// the HUD reads is the last-rendered eye's (the right eye under the Native Stereo Fix, rendered alone), whose width is
+// the eye's, not the UI target's: the cut-out lands at (eye width / UI width) of its place, on the left half for a
+// 1920-wide eye under a 3840-wide UI, and only matches one eye's silhouette when the two widths happen to be equal
+// (2026-11-20). Even placed right the cut-out shows one eye's silhouette to both
+// eyes, and the fighter part that cuts the HUD is behind the screen plane in nearly every case. "Hide in VR" keeps the
+// HUD whole: the variable is held at 0 while VR renders in stereo and the game's own value goes back when it does not.
+// "Cut out for each eye", the default, (mods/vr/HudCutoutPerEye.hpp) leaves the variable
+// alone, turns the game's own cut off by clearing the stencil its marked HUD draws read while their command list runs (put
+// back behind it) and cuts each eye's UI copy with that eye's stencil; it holds the variable at 0 ("Hide") until one of the
+// game's cut-out pixel shaders is recognised, and for the rest of the session once anything it relies on is missing or fails (one log line per cause). It works in a
+// Mopic XR session only: the mapping needs the size the runtime shows the UI quad at (QUAD_FIT_K), so on any other runtime
+// it is "Hide". Games without the variable are not touched.
+void CVarManager::enforce_game_hud_character_cutouts(sdk::UGameEngine* engine) {
+    const auto now = std::chrono::steady_clock::now();
+
+    if (engine == nullptr || now < m_next_hud_cutout_check) {
+        return;
+    }
+
+    m_next_hud_cutout_check = now + std::chrono::milliseconds{500};
+
+    const auto& vr = VR::get();
+    const auto console_manager = sdk::FConsoleManager::get();
+
+    if (vr == nullptr || console_manager == nullptr) {
+        return;
+    }
+
+    static constexpr auto name = L"polaris.UICharacterPriority";
+    const auto variable = (sdk::IConsoleVariable*)console_manager->find(name);
+
+    if (variable == nullptr) {
+        return;
+    }
+
+    std::optional<int32_t> value{};
+
+    try {
+        value = variable->GetInt();
+    } catch (...) {
+        SPDLOG_WARN_ONCE("[HUDCutout] Reading polaris.UICharacterPriority threw; left to the game");
+        return;
+    }
+
+    // IConsoleVariable::Set at its default priority (ECVF_SetByCode), as UEVR's Lua set_int does: the console command
+    // "polaris.UICharacterPriority 0" through UGameEngine::Exec left it at 1 (2026-11-20, three runs).
+    const auto exec = [variable](int32_t v) {
+        CVarManager::record_global_command(std::format("polaris.UICharacterPriority {}", v), "game_hud_character_cutouts");
+
+        try {
+            variable->Set(std::to_wstring(v).c_str());
+        } catch (...) {
+            SPDLOG_ERROR_ONCE("[HUDCutout] Setting polaris.UICharacterPriority threw");
+        }
+    };
+
+    using Mode = VR::HudCutoutMode;
+    const auto stereo = vr->is_rendering_stereo_for_hud();
+    auto mode = stereo ? vr->get_game_hud_cutout_mode() : Mode::GAME;
+
+    if (mode == Mode::PER_EYE && !vr->is_mopic_session()) {
+        SPDLOG_INFO_ONCE("[HUDCutout] Cut out for each eye works in a Mopic XR session only; hiding the cut-outs instead");
+        mode = Mode::HIDE;
+    }
+
+    // Cut out for each eye: Hide until the game's Slate pipelines are known, and for the session after any cause below.
+    if (mode == Mode::PER_EYE) {
+        namespace scan = hud_cutout_slate_scan;
+        const char* why = m_hud_cutout_per_eye_off_why;
+        const char* session_why = nullptr;
+
+        if (why != nullptr) {
+        } else if (g_framework->is_dx11()) {
+            why = "D3D11 (D3D12 only)";
+        } else if (!hud_cutout_per_eye::session_ok(&session_why)) {
+            why = session_why;
+        } else if (scan::failed()) {
+            why = "the rectangle pass could not be made";
+        }
+
+        if (why != nullptr && m_hud_cutout_per_eye_off_why == nullptr) {
+            m_hud_cutout_per_eye_off_why = why;
+            SPDLOG_INFO("[HUDCutout] Cut out for each eye is not available for this session ({}); hiding the cut-outs instead", why);
+        }
+
+        if (why == nullptr && !scan::seen_flag_pipelines()) {
+            // not known yet (before the first cut-out pixel shader, or the game's Slate shaders changed): hidden meanwhile
+            if (m_hud_cutout_unrecognised_since == std::chrono::steady_clock::time_point{}) {
+                m_hud_cutout_unrecognised_since = now;
+            }
+
+            if (!m_hud_cutout_unrecognised_logged && now - m_hud_cutout_unrecognised_since >= std::chrono::seconds{30}) {
+                m_hud_cutout_unrecognised_logged = true;
+                SPDLOG_INFO("[HUDCutout] No cut-out Slate pixel shader of the game is recognised; hiding the cut-outs instead of cutting them per eye");
+            }
+
+            why = "";
+        }
+
+        const auto on = why == nullptr;
+        hud_cutout_per_eye::set_mode(on);
+
+        if (!hud_cutout_per_eye::mode_on()) {
+            mode = Mode::HIDE;
+        } else if (scan::seconds_without_slate() > 10.0) {
+            // safe either way (no flagged draw = nothing cut); a sign the pixel shaders changed
+            SPDLOG_INFO_EVERY_N_SEC(60, "[HUDCutout] Cut out for each eye: no cut-out Slate draw recognised for 10 s");
+        }
+    } else {
+        hud_cutout_per_eye::set_mode(false);
+    }
+
+    if (mode == Mode::HIDE) {
+        if (*value != 0) {
+            if (!m_hud_cutout_original) {
+                m_hud_cutout_original = *value;
+            }
+
+            exec(0);
+            const auto count = ++m_hud_cutout_sets;
+
+            // A game that keeps putting it back would fill the log otherwise.
+            if (count <= 3 || count % 60 == 0) {
+                SPDLOG_INFO("[HUDCutout] polaris.UICharacterPriority {} -> {} while VR renders in stereo (time {}; VR_GameHUDCharacterCutouts: hide)",
+                    *value, variable->GetInt(), count);
+            }
+        }
+    } else if (m_hud_cutout_original) {
+        if (*value == 0) {
+            exec(*m_hud_cutout_original);
+            SPDLOG_INFO("[HUDCutout] polaris.UICharacterPriority 0 -> {}: not hiding (VR not in stereo, or game's own / per eye)",
+                *m_hud_cutout_original);
+        }
+
+        m_hud_cutout_original.reset();
     }
 }
 
