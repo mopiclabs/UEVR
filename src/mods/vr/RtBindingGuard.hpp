@@ -14,7 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <span>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace uevr::rt_guard {
@@ -85,5 +88,67 @@ private:
     uint64_t m_ordinary{0};
     uint64_t m_past_end{0};
     bool m_trusted{false};
+};
+
+// What to do with one list.
+struct Verdict {
+    bool known{};           // the scene's instance count is known; nothing below is set otherwise
+    bool past_end{};
+    bool act{};             // bind 'kept' instead of the list
+    bool became_active{};   // this list completed the trust check
+    uint32_t instances{};
+    std::vector<Binding> kept{};
+
+    // Calls original(std::span<const Binding>) with what is to be bound: the list itself, the bindings that fit, or not at
+    // all when none does.
+    template <typename Original>
+    void bind(std::span<const Binding> list, Original&& original) const {
+        if (!act) {
+            original(list);
+        } else if (!kept.empty()) {
+            original(std::span<const Binding>{kept});
+        }
+    }
+};
+
+// The scenes' instance counts and the verdict on each list. The caller locks.
+class Scenes {
+public:
+    // A scene was created. nullopt: its instance count could not be read, so its lists are left alone. That is not the
+    // same as 0, a scene without instances, whose every binding is past the end.
+    void note(uintptr_t scene, std::optional<uint32_t> instances) {
+        if (!instances) {
+            m_instances.erase(scene);   // the address may be an earlier scene's
+            return;
+        }
+        if (m_instances.size() >= 4096) {
+            m_instances.clear();   // scenes come from a pool of a few addresses; this only bounds the map
+        }
+        m_instances[scene] = *instances;
+    }
+
+    // highest: max_instance(list), which the caller works out before it locks. The list is not empty.
+    Verdict check(uintptr_t scene, std::span<const Binding> list, uint32_t highest) {
+        Verdict out{};
+        const auto it = m_instances.find(scene);
+        if (it == m_instances.end()) {
+            return out;
+        }
+        out.known = true;
+        out.instances = it->second;
+        out.past_end = highest >= out.instances;
+        const bool was_trusted = m_trust.trusted();
+        const bool trusted = m_trust.note(out.past_end);
+        out.became_active = trusted && !was_trusted;
+        if (out.past_end && trusted) {
+            out.act = true;
+            out.kept = bindings_that_fit(list, out.instances);
+        }
+        return out;
+    }
+
+private:
+    std::unordered_map<uintptr_t, uint32_t> m_instances{};  // by scene; an address used again is overwritten at its creation
+    Trust m_trust{};
 };
 }  // namespace uevr::rt_guard

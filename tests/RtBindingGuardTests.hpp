@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "mods/vr/RtBindingGuard.hpp"
@@ -89,6 +92,68 @@ void run(const Expect& expect) {
             trust.note(i % 2 != 0);
         }
         expect(trust.trusted(), "the guard acts where every second list goes past the end");
+    }
+
+    // The path the hooks take: a scene is created, then the game binds a list into it. 'bound' is what reaches the game's
+    // own function, nullopt when it is not called.
+    struct Guard {
+        g::Scenes scenes{};
+        std::optional<std::vector<g::Binding>> bound{};
+
+        g::Verdict set_hit_groups(uintptr_t scene, const std::vector<g::Binding>& list) {
+            bound.reset();
+            auto verdict = scenes.check(scene, list, g::max_instance(list));
+            verdict.bind(list, [&](std::span<const g::Binding> b) { bound.emplace(b.begin(), b.end()); });
+            return verdict;
+        }
+    };
+    constexpr uintptr_t kFirst = 0x1000, kSecond = 0x2000;
+    const auto active_guard = [&] {
+        Guard guard{};
+        guard.scenes.note(kFirst, 100);
+        for (uint32_t i = 0; i < g::Trust::kOrdinaryLists; ++i) {
+            guard.set_hit_groups(kFirst, list_for(100, 3));
+        }
+        return guard;
+    };
+    const auto list = list_for(100, 3);
+
+    {
+        auto guard = active_guard();
+        guard.scenes.note(kSecond, 90);
+        const auto verdict = guard.set_hit_groups(kSecond, list);
+        expect(verdict.act && guard.bound && guard.bound->size() == (88 * 3 + 2 + 1) * 2, "a smaller scene gets the bindings that fit");
+        guard.set_hit_groups(kFirst, list);
+        expect(guard.bound && guard.bound->size() == list.size(), "the first scene still gets its whole list");
+    }
+
+    {
+        auto guard = active_guard();
+        guard.scenes.note(kSecond, 0);
+        const auto verdict = guard.set_hit_groups(kSecond, list);
+        expect(verdict.known && verdict.past_end && verdict.act, "a scene without instances is a known scene");
+        expect(!guard.bound, "nothing is bound into a scene without instances");
+    }
+
+    {
+        // The address was a scene of 100 instances before.
+        auto guard = active_guard();
+        guard.scenes.note(kFirst, 0);
+        guard.set_hit_groups(kFirst, list);
+        expect(!guard.bound, "an address used again for a scene without instances does not keep the old count");
+        guard.scenes.note(kFirst, 90);
+        guard.scenes.note(kFirst, std::nullopt);
+        const auto verdict = guard.set_hit_groups(kFirst, list);
+        expect(!verdict.known && guard.bound && guard.bound->size() == list.size(),
+            "the list of a scene whose instance count could not be read is left alone");
+    }
+
+    {
+        Guard guard{};
+        guard.scenes.note(kSecond, 0);
+        const auto verdict = guard.set_hit_groups(kSecond, list);
+        expect(verdict.past_end && !verdict.act && guard.bound && guard.bound->size() == list.size(),
+            "a list is left alone before the trust check is done");
     }
 }
 

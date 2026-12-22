@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -81,8 +82,7 @@ struct SceneState {
 struct Guard {
     std::atomic<bool> install_started{false};
     std::mutex mtx{};
-    std::unordered_map<uintptr_t, uint32_t> instances{};  // by scene; an address used again is overwritten at its creation
-    rt_guard::Trust trust{};
+    rt_guard::Scenes scenes{};
 
     // since the last log line, and since the start
     struct Counts {
@@ -292,18 +292,11 @@ inline void note_violation(const char* why) {
 
 // --- The binding guard ---
 
-// Render thread: a scene was created with this many instances (0: not known).
-inline void guard_note_scene(uintptr_t scene, uint32_t instances) {
+// Render thread: a scene was created with this many instances (nullopt: not known).
+inline void guard_note_scene(uintptr_t scene, std::optional<uint32_t> instances) {
     auto& g = state().guard;
     std::scoped_lock _{g.mtx};
-    if (instances == 0) {
-        g.instances.erase(scene);
-        return;
-    }
-    if (g.instances.size() >= 4096) {
-        g.instances.clear();   // scenes come from a pool of a few addresses; this only bounds the map
-    }
-    g.instances[scene] = instances;
+    g.scenes.note(scene, instances);
 }
 
 // At most one line in 10 s, and only when a list went past the end since the last one.
@@ -329,8 +322,9 @@ inline void guard_log_locked(Guard& g) {
 // waits for the workers it hands the list to, so a list of our own only has to live until it returns.
 inline void guarded_set_hit_groups(void* ctx, uintptr_t scene, uintptr_t pipeline, uintptr_t num, uintptr_t bindings, uintptr_t a6) {
     auto& s = state();
-    const auto original = [&](uintptr_t count, uintptr_t list) {
-        ((void (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig_set_hit_groups)(ctx, scene, pipeline, count, list, a6);
+    const auto original = [&](uintptr_t list_size, uintptr_t list_data) {
+        ((void (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig_set_hit_groups)(
+            ctx, scene, pipeline, list_size, list_data, a6);
     };
     const auto count = (uint32_t)num;   // a 32-bit argument: the register's upper half is undefined
     if (count == 0 || count > rt_guard::kMaxBindings || !readable((const void*)bindings, count * sizeof(rt_guard::Binding))) {
@@ -339,42 +333,31 @@ inline void guarded_set_hit_groups(void* ctx, uintptr_t scene, uintptr_t pipelin
     }
     const std::span<const rt_guard::Binding> list{(const rt_guard::Binding*)bindings, count};
     const auto max_instance = rt_guard::max_instance(list);
-    std::vector<rt_guard::Binding> kept{};
-    bool act = false;
+    rt_guard::Verdict verdict{};
     {
         auto& g = s.guard;
         std::scoped_lock _{g.mtx};
-        const auto it = g.instances.find(scene);
-        if (it != g.instances.end()) {
-            const auto instances = it->second;
-            const bool past_end = max_instance >= instances;
-            const bool was_trusted = g.trust.trusted();
-            const bool trusted = g.trust.note(past_end);
-            if (trusted && !was_trusted) {
-                SPDLOG_INFO("[RtGuard] Active: {} hit group lists had every instance in their ray tracing scene", rt_guard::Trust::kOrdinaryLists);
-            }
+        verdict = g.scenes.check(scene, list, max_instance);
+        if (verdict.became_active) {
+            SPDLOG_INFO("[RtGuard] Active: {} hit group lists had every instance in their ray tracing scene", rt_guard::Trust::kOrdinaryLists);
+        }
+        if (verdict.known) {
             ++g.recent.lists;
-            if (past_end) {
-                ++g.recent.lists_past_end;
-                g.recent.bindings += count;
-                g.last_max_instance = max_instance;
-                g.last_instances = instances;
-                if (trusted) {
-                    act = true;
-                    kept = rt_guard::bindings_that_fit(list, instances);
-                    g.recent.bindings_dropped += count - kept.size();
-                } else {
-                    ++g.recent.lists_not_acted_on;
-                }
-                guard_log_locked(g);
+        }
+        if (verdict.past_end) {
+            ++g.recent.lists_past_end;
+            g.recent.bindings += count;
+            g.last_max_instance = max_instance;
+            g.last_instances = verdict.instances;
+            if (verdict.act) {
+                g.recent.bindings_dropped += count - verdict.kept.size();
+            } else {
+                ++g.recent.lists_not_acted_on;
             }
+            guard_log_locked(g);
         }
     }
-    if (!act) {
-        original(num, bindings);
-    } else if (!kept.empty()) {
-        original(kept.size(), (uintptr_t)kept.data());
-    }
+    verdict.bind(list, [&](std::span<const rt_guard::Binding> to_bind) { original(to_bind.size(), (uintptr_t)to_bind.data()); });
 }
 
 // --- RHI thread (command context vtable) ---
@@ -519,7 +502,9 @@ inline void hook_dispatch(void* ctx, uintptr_t pipeline, uintptr_t ray_gen, uint
 inline void** hook_create(void* rhi, void** ret, const void* initializer) {
     auto& s = state();
     const auto mode = (Mode)s.mode.load();
-    const auto instances = readable(initializer, 16) ? *(const uint32_t*)((uintptr_t)initializer + 8) : 0u;
+    const auto instance_count = readable(initializer, 16) ?
+        std::optional{*(const uint32_t*)((uintptr_t)initializer + 8)} : std::nullopt;
+    const auto instances = instance_count.value_or(0);
     ++s.creates_in_family;
 
     if (s.role == Role::Right && s.left_scene != 0 && s.left_scene_frame == s.role_frame && s.creates_in_family == 1) {
@@ -561,7 +546,7 @@ inline void** hook_create(void* rhi, void** ret, const void* initializer) {
 
     auto* result = ((void** (*)(void*, void**, const void*))s.orig_create)(rhi, ret, initializer);
     const auto scene = (uintptr_t)*result;
-    guard_note_scene(scene, instances);
+    guard_note_scene(scene, instance_count);
 
     if (s.role == Role::Right && scene != 0 && s.creates_in_family == 1) {
         std::scoped_lock _{s.scenes_mtx};
@@ -629,6 +614,27 @@ inline void close_pair() {
     }
     s.pair_left_creates = s.pair_right_creates = 0;
     last_pipeline_mismatch = pipeline_mismatch;
+}
+
+// Runs one step of the installation. An exception (PointerHook throws when a vtable's page cannot be made writable) must
+// not reach the game's thread or end ours: it turns the installation off instead, with one log line. False then.
+template <typename Step>
+inline bool install_step(Step&& step) {
+    auto& s = state();
+    const auto failed = [&](const char* why) {
+        s.failed = true;
+        SPDLOG_WARN("[RtShare] Installing the hooks failed ({}); {}", why,
+            s.create_hooked ? "share off" : "share and binding guard off");
+    };
+    try {
+        step();
+        return true;
+    } catch (const std::exception& e) {
+        failed(e.what());
+    } catch (...) {
+        failed("unknown exception");
+    }
+    return false;
 }
 
 // Finds the context vtable slots (install_mtx held). False, with one log line, where they are not what they should be.
@@ -711,10 +717,9 @@ inline bool find_context_slots_locked() {
     return true;
 }
 
-// Hooks the context slots the binding guard needs and, for the share, the others (install_mtx held).
-inline void install_context_hooks_locked(bool for_share) {
+inline void hook_context_slots_locked(bool for_share) {
     auto& s = state();
-    if (!find_context_slots_locked()) {
+    if (s.failed || !find_context_slots_locked()) {
         return;
     }
     const auto hook = [&](uintptr_t slot, void*& original, void* replacement) {
@@ -739,6 +744,15 @@ inline void install_context_hooks_locked(bool for_share) {
             }
         }
         s.context_hooked = true;
+    }
+}
+
+// Hooks the context slots the binding guard needs and, for the share, the others (install_mtx held).
+inline void install_context_hooks_locked(bool for_share) {
+    auto& hooks = state().hooks;
+    const auto before = hooks.size();
+    if (!install_step([&] { hook_context_slots_locked(for_share); })) {
+        hooks.resize(before);   // takes the ones this attempt placed out again
     }
 }
 
@@ -768,7 +782,7 @@ inline void guard_on_family_render(bool dx12) {
         return;
     }
     if (!s.guard.install_started.exchange(true)) {
-        std::thread{[] { install_guard(); }}.detach();
+        install_step([] { std::thread{[] { install_step(install_guard); }}.detach(); });
     }
     if (!s.create_hooked && !s.failed && s.guard_hooked && s.scene_vtable.load() != 0) {
         install_create_hook();
@@ -917,7 +931,9 @@ inline void install_create_hook() {
     }
     const auto entry = vtable + 8 * found[0];
     s.orig_create = (void*)*(uintptr_t*)entry;
-    s.hooks.push_back(std::make_unique<PointerHook>((void**)entry, (void*)&hook_create));
+    if (!install_step([&] { s.hooks.push_back(std::make_unique<PointerHook>((void**)entry, (void*)&hook_create)); })) {
+        return;
+    }
     s.create_hooked = true;
     SPDLOG_INFO("[RtShare] RHICreateRayTracingScene = FDynamicRHI slot {} ({:x}); observing frame pairs", found[0], (uintptr_t)s.orig_create);
 }
@@ -955,7 +971,7 @@ inline bool right_eye_shares_this_frame() {
 // the right eye's submission only (render-thread safe, like the other second-submission holds) leaves that list nearly
 // empty: Hogwarts Legacy's r.RayTracing.Culling.MinDistance (an engine extension) culls everything; on a stock
 // 4.26/4.27 renderer, r.RayTracing.Culling 1 with radius 0 and angle 180 culls everything behind the camera.
-// Hogwarts Legacy 4.27, blade18 2026-11-06: render thread -1.5 ms, RHI thread -1.2 ms per frame on top of the share,
+// Hogwarts Legacy 4.27, one test PC, 2026-11-06: render thread -1.5 ms, RHI thread -1.2 ms per frame on top of the share,
 // eyes unchanged.
 class RightGatherCullHold {
 public:
