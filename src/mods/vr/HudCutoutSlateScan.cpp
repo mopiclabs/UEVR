@@ -1059,7 +1059,7 @@ struct FrameRead {
 };
 std::array<FrameRead, SLOTS> g_frame_read{};
 std::atomic<uint32_t> g_uncleared_frames{0};  // own_cut_on(): in a row, with fighters
-std::atomic<uint32_t> g_unseen_frames{0};     // own_cut_on(): without them, before the first cleared read
+std::atomic<uint32_t> g_unseen_frames{0};     // without them, before the first cleared read (log only)
 std::atomic<bool> g_ever_cleared{false};
 std::atomic<double> g_last_slate{-1.0};
 std::atomic<double> g_active_since{-1.0};
@@ -1833,7 +1833,11 @@ uint64_t frame_tag(bool stencil_cleared, bool fighters) {
             } else if (n > 0 && r.fighters) {
                 ++g_uncleared_frames;
             } else if (n > 0 && !g_ever_cleared) {
-                ++g_unseen_frames;
+                if (++g_unseen_frames == UNSEEN_LOG) {
+                    spdlog::info("[HUDCutout] Cut out for each eye: {} frames with marked HUD draws and no fighters recognised so far "
+                                 "(custom depth draws). Normal before the first fight; after one, fighters are no longer recognised "
+                                 "and the game's own cut-outs stay", UNSEEN_LOG);
+                }
             }
         }
     }
@@ -2290,11 +2294,15 @@ bool seen_flag_pipelines() {
 }
 
 bool own_cut_on() {
-    return g_uncleared_frames.load(std::memory_order_relaxed) >= UNCLEARED_MAX || g_unseen_frames.load(std::memory_order_relaxed) >= UNSEEN_MAX;
+    return g_uncleared_frames.load(std::memory_order_relaxed) >= UNCLEARED_MAX;
 }
 
 uint32_t uncleared_frames() {
-    return g_uncleared_frames.load(std::memory_order_relaxed) + g_unseen_frames.load(std::memory_order_relaxed);
+    return g_uncleared_frames.load(std::memory_order_relaxed);
+}
+
+uint32_t unseen_frames() {
+    return g_unseen_frames.load(std::memory_order_relaxed);
 }
 
 bool pre_hook_lasting() {

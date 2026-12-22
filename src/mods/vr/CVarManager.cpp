@@ -1189,9 +1189,8 @@ void CVarManager::enforce_native_stereo_fix_cvars() {
 
 // VR_GameHUDCharacterCutouts (0 Hide in VR; 2 Game's own; 3 Cut out for each eye, default; a stored 1, the removed
 // "Fit to one eye", reads as 3: VR::normalise_hud_cutout_value). TEKKEN 8 (UE 5.2.1) cuts its HUD
-// where a fighter overlaps it: its Slate pixel
-// shaders read the scene's custom stencil (fighters write 1 / 2) at ((ui uv * WindowXY) - OffsetXY) * ViewportScale and
-// discard the HUD pixel where it is not 0; `polaris.UICharacterPriority` (1 by default) turns that on. In VR the stencil
+// where a fighter overlaps it: a HUD pixel is dropped where the scene's custom stencil (fighters write 1 / 2) is set at the
+// same place on the screen; `polaris.UICharacterPriority` (1 by default) turns that on. In VR the stencil
 // the HUD reads is the last-rendered eye's (the right eye under the Native Stereo Fix, rendered alone), whose width is
 // the eye's, not the UI target's: the cut-out lands at (eye width / UI width) of its place, on the left half for a
 // 1920-wide eye under a 3840-wide UI, and only matches one eye's silhouette when the two widths happen to be equal
@@ -1203,11 +1202,12 @@ void CVarManager::enforce_native_stereo_fix_cvars() {
 // back behind it) and cuts each eye's UI copy with that eye's stencil; it holds the variable at 0 ("Hide") until one of the
 // game's cut-out pixel shaders is recognised, and for the rest of the session once anything it relies on is missing or fails (one log line per cause). It works in a
 // Mopic XR session only: the mapping needs the size the runtime shows the UI quad at (QUAD_FIT_K), so on any other runtime
-// it is "Hide". Games without the variable are not touched.
+// it is "Hide". Nothing runs outside TEKKEN 8's process: the variable is its own, and looking up one that a game does not have
+// walks its whole console variable table.
 void CVarManager::enforce_game_hud_character_cutouts(sdk::UGameEngine* engine) {
     const auto now = std::chrono::steady_clock::now();
 
-    if (engine == nullptr || now < m_next_hud_cutout_check) {
+    if (!hud_cutout_per_eye::in_game() || engine == nullptr || now < m_next_hud_cutout_check) {
         return;
     }
 

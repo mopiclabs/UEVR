@@ -4201,8 +4201,9 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         if (hud_cutout_per_eye::mode_on() &&
                             hud_cutout_per_eye::render(g_framework->get_d3d12_hook()->get_command_queue(), ui_submit_texture,
                                 &per_eye_left, &per_eye_right)) {
-                            m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::UI, per_eye_left, draw_2d_view, clear_rt, ENGINE_SRC_COLOR);
-                            m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT, per_eye_right, draw_2d_view, clear_rt, ENGINE_SRC_COLOR);
+                            // the desktop view once, with the first copy; the game's UI target is cleared after the last one
+                            m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::UI, per_eye_left, draw_2d_view, std::nullopt, ENGINE_SRC_COLOR);
+                            m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT, per_eye_right, std::nullopt, clear_rt, ENGINE_SRC_COLOR);
                         } else {
                             m_openxr.copy(
                                 (uint32_t)runtimes::OpenXR::SwapchainIndex::UI,

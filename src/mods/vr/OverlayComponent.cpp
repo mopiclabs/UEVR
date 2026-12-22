@@ -1062,6 +1062,10 @@ std::optional<std::reference_wrapper<XrCompositionLayerCylinderKHR>> OverlayComp
 
     const auto is_left_eye = eye == XR_EYE_VISIBILITY_BOTH || eye == XR_EYE_VISIBILITY_LEFT;
 
+    if (is_left_eye && hud_cutout_per_eye::mode_on()) {
+        hud_cutout_per_eye::note_no_quad();  // its mapping is for a flat quad: the HUD stays whole on a cylinder
+    }
+
     auto& layer = is_left_eye ? this->m_slate_layer_cylinder : this->m_slate_layer_cylinder_right;
 
     layer.type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;

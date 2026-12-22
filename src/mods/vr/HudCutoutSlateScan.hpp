@@ -118,11 +118,13 @@ bool pre_hook_lasting();
 bool is_flag_pipeline(ID3D12PipelineState* pso);
 bool seen_flag_pipelines();
 // The game's own cut is on: it flagged HUD draws but no stencil read of it was cleared, for UNCLEARED_MAX frames in a row
-// with fighters drawn, or for UNSEEN_MAX frames of a session that never had such a read. (Menus and loading screens have
-// flagged draws without fighters, and so without a read: up to about 190 frames per 10 s, 2026-12-07.)
-constexpr uint32_t UNCLEARED_MAX = 300, UNSEEN_MAX = 1800;
+// with fighters drawn. Frames without fighters never count: the stencil is empty in them, so nothing is cut, and a menu can
+// flag draws for as long as the player stays in it. unseen_frames() counts them until the first cleared read, for the log
+// only (one line at UNSEEN_LOG: after a fight it means the fighters' draws are no longer recognised).
+constexpr uint32_t UNCLEARED_MAX = 300, UNSEEN_LOG = 1800;
 bool own_cut_on();
 uint32_t uncleared_frames();
+uint32_t unseen_frames();
 // Seconds since the last recognised Slate draw while active (the caller hides the cut-outs past 10 s).
 double seconds_without_slate();
 // One line every 10 s while active: frames used, frames skipped per cause; a second line with the replay's CPU

@@ -56,6 +56,12 @@
 //    injected), between two marked draws: (a) only that frame is not cut, the next one is, counted with its time; (b) one
 //    after the last marked draw does not count; (c) 320 frames in a row without fighters keep the mode; (d) 200 with
 //    fighters, one normal frame, 200 more keep it too; (e) the 300th in a row with fighters ends it for the session
+// 29 (a) what is submitted follows the mode: after every present frame() says "two eye copies" only if that present made them
+//    (checked in every stage; switching the mode off while frames are cut is the case that matters); (b) an eye pair belongs
+//    to its own present: a pair of a frame that was not cut (no complete replay) is not used by a later frame without a
+//    scene, nor after the mode went off and on; (c) a UI that is not a flat quad (cylinder) has no mapping: not cut
+// "menu" (run on its own, no debug layer): 2000 frames of marked HUD draws without a scene from the start (more than a menu
+//    showed, UNSEEN_MAX is 1800): the session stays usable, the crash latch is not armed; then a scene: armed, and cut
 // "other-game" (run on its own): the process is not TEKKEN 8's: the mode does not turn on, no hook is installed, the stencil
 //    keeps its fighters, nothing is cut
 // Pass: no debug-layer warning / error, device not removed, every check holds.
@@ -272,8 +278,10 @@ struct Eyes {
 };
 
 int main(int argc, char** argv) {
-    const bool gbv = !(argc > 1 && std::string{argv[1]} == "nogbv");
-    // stage 12's child sessions: "nogbv latch <profile dir> <frames> <exit|kill>"; exit code = frames cut
+    const bool menu = argc > 1 && std::string{argv[1]} == "menu";
+    const bool gbv = !(argc > 1 && std::string{argv[1]} == "nogbv") && !menu;
+    // stage 12's child sessions: "nogbv latch <profile dir> <frames> <exit|kill|menu-kill>"; exit code =
+    // frames cut
     const bool other_game = argc > 1 && std::string{argv[1]} == "other-game";
     const bool pre_hook = argc > 1 && std::string{argv[1]} == "pre-hook";
     const bool latch_child = argc >= 6 && !gbv && std::string{argv[2]} == "latch";
@@ -1020,7 +1028,13 @@ int main(int argc, char** argv) {
 
     // eye positions for the mapping (the overlay's note): quad 1 m ahead, identity mapping at k = QUAD_FIT_K
     float right_x = 0.0f;
+    bool flat_quad = true;  // stage 29c: false = the overlay submits the UI as a cylinder
     auto note_views = [&] {
+        if (!flat_quad) {
+            pe::note_no_quad();
+            return;
+        }
+
         const float qp[3]{0, 0, -1}, qr[4]{0, 0, 0, 1};
         const float lp[3]{0, 0, 0}, rp[3]{right_x, 0, 0}, rot[4]{0, 0, 0, 1};
         const float th = std::atan(0.5625f);
@@ -1033,11 +1047,13 @@ int main(int argc, char** argv) {
     struct Result { bool cut{}; int px[2]{}; int zero_nonzero[2]{}; int colour_cut[2]{}; int colour_kept[2]{}; std::vector<uint8_t> img[2]; };
 
     // one present: render, then the two outputs' cut (alpha 0) pixels
+    int submitted_wrong = 0;  // stage 29a
     auto present = [&]() {
         Result r{};
         note_views();
         ID3D12Resource* out[2]{};
-        r.cut = pe::render(g_queue, ui, &out[0], &out[1]);
+        r.cut = pe::mode_on() && pe::render(g_queue, ui, &out[0], &out[1]);  // as D3D12Component::on_frame's UI copy
+        submitted_wrong += pe::frame() != r.cut;                             // what its layer submission reads
 
         if (r.cut) {
             lr.reset();
@@ -1112,7 +1128,8 @@ int main(int argc, char** argv) {
         // 6 a rect taller than half the UI, 7 a rect of exactly half, 8 stage 14 (one list), 9 stage 15 (two),
         // 10 stage 17 (scene state before the UI in the same list), 11 / 12 stage 19 (a depth-stencil view bound: the
         // pipeline tests neither / stencil), 13 stage 20 (all Slate state set before the UI target is bound, 14 stage 21 (stencil clipping), 15 stage 19c),
-        // 16 / 17 / 18 stage 28 (a pre-hook pipeline between two marked draws / after the last one / between, no fighters)
+        // 16 / 17 / 18 stage 28 (a pre-hook pipeline between two marked draws / after the last one / between, no fighters),
+        // 19 the marked HUD without a scene (a menu)
         record_scene(read_stencil);
 
         switch (slate_mode) {
@@ -1139,6 +1156,7 @@ int main(int argc, char** argv) {
         case 16: record_pre_hook(lb, true); game_execute({la.l, lb.l}); break;
         case 17: record_pre_hook(lb, false); game_execute({la.l, lb.l}); break;
         case 18: record_pre_hook(lb, true); game_execute({lb.l}); break;
+        case 19: record_slate(lb, 1, 0, true); game_execute({lb.l}); break;
         }
 
         ++frames;
@@ -1147,12 +1165,13 @@ int main(int argc, char** argv) {
 
     if (latch_child) {
         // one session for stage 12: the frames it cut (as expected) is the exit code; "exit" records a clean quit as
-        // UEVR's DllMain does on ExitProcess, "kill" ends without it (as TerminateProcess)
+        // UEVR's DllMain does on ExitProcess, "kill" ends without it (as TerminateProcess); "menu-kill": the same without a
+        // scene in any frame
         pe::set_mode(true);
         const int frames_n = std::atoi(argv[4]);
         int cut_frames = 0;
         for (int i = 0; i < frames_n; ++i) {
-            const auto r = frame(0);
+            const auto r = frame(std::string{argv[5]} == "menu-kill" ? 19 : 0);
             cut_frames += r.cut && close_to(r.px[0], expect(0, 0, 1), 2) && close_to(r.px[1], expect(1, 0, 1), 2);
         }
         if (std::string{argv[5]} == "exit") { pe::on_process_exit(); }
@@ -1222,6 +1241,37 @@ int main(int argc, char** argv) {
         CHECK(!ok && !pe::mode_on() && cut == 0 && kept == 80 && unhooked, "other game");
         std::printf("%s\n", bad == 0 && g_fail == 0 ? "REPRO PASS" : "REPRO FAIL");
         return bad == 0 && g_fail == 0 ? 0 : 1;
+    }
+
+    // ---- "menu". (a process of its own: the session's first frames) a long menu before the first fight ----
+    if (menu) {
+        const auto latch_line = [&] {
+            std::ifstream f{g_profile / "hud_cutout_per_eye_latch.txt"};
+            std::string word{};
+            f >> word;
+            return word.empty() ? std::string{"none"} : word;
+        };
+        pe::set_mode(true);
+        int cut = 0;
+        for (int i = 0; i < 2000; ++i) { cut += frame(19).cut; }
+        const char* why = nullptr;
+        const bool ok = pe::session_ok(&why) && pe::mode_on();
+        const auto in_menu = latch_line();
+        frame(0);
+        const auto in_fight = latch_line();
+        int first = 0, fight_cut = 0;
+        while (first < 200 && !frame(0).cut) { ++first; }
+        for (int i = 0; i < 20; ++i) {
+            const auto r = frame(0);
+            fight_cut += r.cut && close_to(r.px[0], expect(0, 0, 1), 2) && close_to(r.px[1], expect(1, 0, 1), 2);
+        }
+        std::printf("menu 2000 marked frames without a scene: cut %d (want 0), session %s (%s), latch %s (want none); then a scene: latch %s "
+                    "(want pending), cut %d / 20\n", cut, ok ? "ok" : "off", why ? why : "-", in_menu.c_str(), in_fight.c_str(), fight_cut);
+        CHECK(cut == 0 && ok && in_menu == "none" && in_fight == "pending" && fight_cut == 20, "menu");
+        CHECK(submitted_wrong == 0, "29a submitted as eye copies without them, or not with them: %d frames", submitted_wrong);
+        CHECK(g_dev->GetDeviceRemovedReason() == S_OK, "device removed");
+        std::printf("%s\n", g_fail == 0 ? "REPRO PASS" : "REPRO FAIL");
+        return g_fail == 0 ? 0 : 1;
     }
 
     // ---- 28. (a process of its own: the session ends in it) HUD draws on a pipeline made before the hooks ----
@@ -1489,6 +1539,46 @@ int main(int argc, char** argv) {
         }
         std::printf("10 off -> on: cut while off %d, during warm-up %d, after %d / 10\n", off_cut, warm, after);
         CHECK(off_cut == 0 && warm == 0 && after >= 9, "mode off -> on");
+        bad += report_messages();
+    }
+
+    // ---- 29. what is submitted follows the mode; an eye pair belongs to its own present; no mapping without a flat quad ----
+    {
+        const auto before = submitted_wrong;
+        CHECK(frame(0).cut, "29a cut before");
+        pe::set_mode(false);
+        const bool at_once = !pe::frame();
+        for (int i = 0; i < 5; ++i) { frame(0); }
+        pe::set_mode(true);
+        for (int i = 0; i < 70; ++i) { frame(0); }
+        const auto wrong = submitted_wrong - before;
+        std::printf("29a mode off while frames are cut: single UI at once %d, presents submitted wrong %d (want 0)\n", (int)at_once, wrong);
+        CHECK(at_once && wrong == 0, "29a");
+
+        int stale = 0, own = 0;
+        for (int i = 0; i < 6; ++i) {
+            CHECK(!frame(3).cut, "29b the frame without a complete replay");
+            stale += frame(19).cut;  // no scene in it: only the last frame's pair could cut it
+            own += frame(0).cut;
+        }
+        frame(3);
+        pe::set_mode(false);
+        frame(19);
+        pe::set_mode(true);
+        int stale_on = 0;
+        for (int i = 0; i < 70; ++i) { stale_on += frame(19).cut; }
+        std::printf("29b a pair of an earlier frame used: %d / 6, after off -> on %d / 70 (want 0), frames with their own pair cut %d / 6\n",
+            stale, stale_on, own);
+        CHECK(stale == 0 && stale_on == 0 && own == 6, "29b");
+
+        CHECK(frame(0).cut, "29c cut before");
+        flat_quad = false;
+        int cylinder = 0;
+        for (int i = 0; i < 6; ++i) { cylinder += frame(0).cut; }
+        flat_quad = true;
+        const bool again = frame(0).cut;
+        std::printf("29c UI on a cylinder: cut %d / 6 (want 0), on a quad again %d\n", cylinder, (int)again);
+        CHECK(cylinder == 0 && again, "29c");
         bad += report_messages();
     }
 
@@ -2150,6 +2240,11 @@ int main(int argc, char** argv) {
         // another build's lines (old format too) do not count
         latch_case("another build's pending", "pending 1 Jan  1 2026 00:00:00", false, 600, "exit", true, "ok " + B);
         latch_case("old format pending", "pending " + B, false, 600, "exit", true, "ok " + B);
+        // killed in the menus, before any clear or per-eye pass: nothing to blame; an earlier unexplained ending stays counted
+        // and the next launch does not count this one too
+        latch_case("killed in the menus", "", false, 90, "menu-kill", false, "");
+        latch_case("killed in the menus after an unexplained ending", "pending 0 " + B, false, 90, "menu-kill", false, "quit 1 " + B);
+        latch_case("killed in the menus after a quit", "quit 1 " + B, false, 90, "menu-kill", false, "quit 1 " + B);
         // already ok: stays ok, exit writes nothing
         latch_case("ok", "ok " + B, false, 600, "exit", true, "ok " + B);
     }
@@ -2427,6 +2522,7 @@ int main(int argc, char** argv) {
         std::printf("18 a steady_clock timer alone: %.1f ns per call (uncontended)\n", old_timer);
     }
 
+    CHECK(submitted_wrong == 0, "29a submitted as eye copies without them, or not with them: %d frames", submitted_wrong);
     const auto removed = g_dev->GetDeviceRemovedReason();
     CHECK(removed == S_OK, "device removed 0x%08x", (unsigned)removed);
     const char* why = nullptr;

@@ -51,8 +51,8 @@ void on_process_exit();
 
 // The process is TEKKEN 8's (full game and demo both run Polaris-Win64-Shipping.exe), decided once from the exe name
 // (logged once). Outside it D3D12Hook skips every call below and set_mode(true) fails the session (the cut-outs are
-// hidden), so other games pay one static bool per hooked call. CVarManager's polaris.UICharacterPriority handling is not
-// gated (it needs the variable, which only TEKKEN has).
+// hidden), so other games pay one static bool per hooked call; CVarManager does not look for polaris.UICharacterPriority
+// there either.
 bool in_game();
 
 // D3D12 hooks, fed only in_game() (cheap): pipeline creation (custom depth pipelines, Slate flag pixel shaders, every pipeline
@@ -73,9 +73,14 @@ void note_quad_and_views(const float quad_pos[3], const float quad_rot[4], float
     const float left_pos[3], const float left_rot[4], const float left_fov[4],
     const float right_pos[3], const float right_rot[4], const float right_fov[4]);
 
-// Present thread, UEVR's UI copy (UI render target in NPSR|PSR): renders the two eye copies on UEVR's own list on the
+// The same place when the UI goes out as anything but a flat quad (a cylinder): no mapping, so nothing is cut until the next
+// note_quad_and_views.
+void note_no_quad();
+
+// Present thread, UEVR's UI copy (UI render target in NPSR|PSR), at every present while mode_on(): renders the two eye copies on UEVR's own list on the
 // game's queue. True: *left / *right are ready (NPSR|PSR) for the UI / UI_RIGHT copies and the frame is submitted as
 // left / right eye quads (frame()). False: the caller does the usual single UI copy (uncut).
 bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left, ID3D12Resource** right);
+// The last render() returned true and the mode is still on.
 bool frame();
 }

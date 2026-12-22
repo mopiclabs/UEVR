@@ -174,10 +174,11 @@ std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> g_queue_state{};  // 
 ComPtr<ID3D12Resource> g_hud_read{};  // the last target read since the last present (a reference: used until then only)
 std::unordered_map<ID3D12Resource*, Buf> g_save{};  // the stencil plane while it is cleared, by target
 
+// the eye pair of the submissions since the last present: taken (or dropped) by every render(), so it never outlives its own
+// present; `right` is a reference because render() reads its description, `left` is only a key into g_capture
 struct Pair {
     ID3D12Resource* left{};
-    ID3D12Resource* right{};
-    uint64_t seq{};
+    ComPtr<ID3D12Resource> right{};
 };
 Pair g_pair{};
 
@@ -370,7 +371,7 @@ void frame_finish() {
         } else if (others > 1) {
             ++g_count.pair_many_others;
         } else {
-            g_pair = Pair{other, g_read, g_pair.seq + 1};
+            g_pair = Pair{other, g_read};
             ++g_count.pair_ok;
         }
     }
@@ -473,11 +474,14 @@ bool eye_mapping(const float quad_pos[3], const float quad_rot[4], float w, floa
 }
 
 // ---- crash latch: "<profile>\hud_cutout_per_eye_latch.txt", one line per build:
-//   "pending <n> <build>"  armed: from just before this build's first per-eye frame until LATCH_FRAMES passes have
-//                          completed on the GPU (n = earlier sessions of this build that ended without a clean exit)
+//   "pending <n> <build>"  armed: from this build's first frame with a stencil clear to make or an eye pair (the first scene
+//                          with fighters, just before the first clear and the first per-eye pass; not in the menus before
+//                          it) until LATCH_FRAMES passes have completed on the GPU (n = earlier sessions of this build that
+//                          ended without a clean exit)
 //   "ok <build>"           LATCH_FRAMES passes completed once: never checked again for this build
 //   "quit <n> <build>"     the session quit cleanly before that (ExitProcess reached DllMain): proves nothing, blames
-//                          nothing; the next launch arms again with the same n
+//                          nothing; the next launch arms again with the same n. Also written over a "pending" left behind
+//                          when that session gets another try, so an ending before it is armed again is not counted
 //   "fault <build>"        the GPU device was removed while armed: the mode stays off for this build
 // A launch that finds "pending" left behind (the session ended without ExitProcess: UE's crash and device-removed
 // paths, a hang killed from outside) keeps the mode off for this build when there is crash evidence (UEVR's crash.dmp
@@ -487,7 +491,8 @@ bool eye_mapping(const float quad_pos[3], const float quad_rot[4], float w, floa
 constexpr uint64_t LATCH_FRAMES = 300;
 constexpr uint32_t LATCH_UNEXPLAINED_MAX = 2;  // endings without a clean exit or evidence before the mode stays off
 const std::string BUILD_ID = std::string{__DATE__} + " " + __TIME__;
-int g_latch_state{0};  // 0 not checked, 1 armed, 2 cleared, 3 blocked (under g_mutex)
+int g_latch_state{0};  // 0 not checked, 1 armed, 2 cleared, 3 blocked, 4 checked, not armed yet (under g_mutex)
+bool g_latch_wanted{};  // a stencil clear was due while the latch was not armed (under g_mutex)
 uint64_t g_latch_fence{0};
 uint32_t g_latch_unexplained{0};
 
@@ -565,7 +570,6 @@ struct Pass {
     size_t slot_next{};
     uint64_t fence_value{};
     HANDLE event{};
-    uint64_t pair_seq_used{};
     uint64_t frames_done{};
     uint64_t last_render{};
     uint64_t mode_on_present{};  // present count when the mode last turned on (warm-up)
@@ -932,7 +936,7 @@ ClearSlot* make_clear_locked(ID3D12CommandQueue* queue, ID3D12Resource* res, D3D
 // nullptr, which leaves this one list (so this frame) with the game's own cut. Counted; the cut-outs are hidden for the
 // session only when it lasts (scan::own_cut_on()).
 ClearSlot* clear_for_list_locked(ID3D12CommandQueue* queue, ID3D12CommandList* list, const ListRec& rec) {
-    if (g_session_failed.load() || g_latch_state == 0 || g_latch_state == 3) {
+    if (g_session_failed.load() || g_latch_state == 3) {
         return nullptr;
     }
 
@@ -951,6 +955,11 @@ ClearSlot* clear_for_list_locked(ID3D12CommandQueue* queue, ID3D12CommandList* l
     }
 
     g_read_left = true;  // until it is cleared below
+
+    if (g_latch_state != 1 && g_latch_state != 2) {
+        g_latch_wanted = true;  // armed at this frame's present, so the clears start with the next one
+        return nullptr;
+    }
 
     if (rec.render_pass || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         ++g_count.no_place;
@@ -1008,8 +1017,9 @@ void prepare_locked(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* co
     }
 }
 
-// false: the mode stays off for this session (under g_mutex)
-bool latch_allows() {
+// false: the mode stays off for this session (under g_mutex). `work`: this frame had a stencil clear due or an eye pair: the
+// latch is armed before the first of either is done
+bool latch_allows(bool work) {
     if (g_latch_state == 0) {
         std::string word{}, rest{};
         uint32_t unexplained{};
@@ -1044,10 +1054,17 @@ bool latch_allows() {
         } else if (same && word == "pending") {
             spdlog::warn("[HUDCutout] Cut out for each eye: the last session of this build ended during its first per-eye "
                          "frames without a clean exit or a crash record; trying once more");
-            arm_latch(unexplained + 1);
+            g_latch_unexplained = unexplained + 1;
+            write_latch("quit " + std::to_string(g_latch_unexplained) + " " + BUILD_ID);
+            set_latch_state(4);
         } else {
-            arm_latch(same && word == "quit" ? unexplained : 0);
+            g_latch_unexplained = same && word == "quit" ? unexplained : 0;
+            set_latch_state(4);
         }
+    }
+
+    if (work && g_latch_state == 4) {
+        arm_latch(g_latch_unexplained);
     }
 
     if (g_latch_state == 1 && g_latch_fence != 0 && g_pass.fence != nullptr && g_pass.fence->GetCompletedValue() >= g_latch_fence) {
@@ -1079,10 +1096,10 @@ void log_locked() {
                  "no left eye {}, two or more {} | captures skipped {} | buffers released while referenced (deferred) {} | HUD lists run with "
                  "the stencil they read cleared {}; left with the game's own cut: no read since the last present {}, state not known {}, the "
                  "list uses the target itself {}, render pass or not a direct list {}, no buffer or list {} | marked HUD frames without a clear {} "
-                 "(hidden for the session at {} in a row with fighters, or {} before the first clear) | targets dropped {}",
+                 "(hidden for the session at {} in a row with fighters) | marked HUD frames before any fighters {} | targets dropped {}",
         c.rendered, c.warmup, c.no_mapping, c.no_pair, c.no_rects, c.size_mismatch, c.not_ready, c.pair_ok, c.pair_no_read,
         c.pair_read_not_captured, c.pair_no_other, c.pair_many_others, c.capture_skipped, c.retired_in_use, c.hud_cleared, c.no_hud_read,
-        c.no_state, c.own_use, c.no_place, c.no_objects, scan::uncleared_frames(), scan::UNCLEARED_MAX, scan::UNSEEN_MAX, c.dropped);
+        c.no_state, c.own_use, c.no_place, c.no_objects, scan::uncleared_frames(), scan::UNCLEARED_MAX, scan::unseen_frames(), c.dropped);
     g_count = Counters{};
     scan::log_window();
 }
@@ -1682,6 +1699,7 @@ void set_mode(bool on) {
     }
 
     scan::set_active(on);
+    g_frame_per_eye = false;  // off: render() is not called any more; the UI goes out as one quad from now on
 
     {
         std::scoped_lock _{g_mutex};
@@ -1692,7 +1710,8 @@ void set_mode(bool on) {
         g_read = g_slate_read = nullptr;
         g_queue_state.clear();  // barriers are not followed while the mode is off
         g_hud_read.Reset();
-        g_read_cleared = g_read_left = g_cd_drawn = false;
+        g_pair = Pair{};
+        g_read_cleared = g_read_left = g_cd_drawn = g_latch_wanted = false;
         g_next_log = Clock::time_point{};
     }
 
@@ -1947,13 +1966,20 @@ void note_quad_and_views(const float quad_pos[3], const float quad_rot[4], float
     }
 }
 
+void note_no_quad() {
+    std::scoped_lock _{g_map_mutex};
+    g_map_ok = false;
+}
+
 bool frame() {
-    return g_frame_per_eye.load();
+    // the mode may have gone off (game thread) while the last render() ran
+    return g_mode.load() && g_frame_per_eye.load();
 }
 
 bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left, ID3D12Resource** right) {
     g_frame_per_eye = false;
-    bool cleared{}, fighters{};
+    bool cleared{}, fighters{}, latch_wanted{};
+    Pair pair{};  // released after g_mutex
     {
         Internal internal{};
         std::scoped_lock _{g_mutex};
@@ -1969,6 +1995,8 @@ bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left
         }
 
         fighters = std::exchange(g_cd_drawn, false);
+        latch_wanted = std::exchange(g_latch_wanted, false);
+        std::swap(pair, g_pair);
         g_slate_read = nullptr;
     }
 
@@ -2002,8 +2030,8 @@ bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left
 
     if (const bool own_cut = scan::own_cut_on(); own_cut || scan::pre_hook_lasting()) {
         // the game's own (one-eye) cut stays on / the HUD keeps draws that may be marked and cannot be told
-        static const auto why = fmt::format("no clear of the stencil the marked HUD draws read, for {} frames in a row with fighters or {} "
-                                            "before the first clear", scan::UNCLEARED_MAX, scan::UNSEEN_MAX);
+        static const auto why = fmt::format("no clear of the stencil the marked HUD draws read, for {} frames in a row with fighters",
+                                            scan::UNCLEARED_MAX);
         static const auto why_pre = fmt::format("HUD draws on pipelines made before UEVR's hooks, in {} frames in a row with fighters",
                                                 scan::PRE_HOOK_MAX);
         {
@@ -2020,7 +2048,7 @@ bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left
     Internal internal{};  // every D3D12 call below (resource / list creation, our recording) feeds nothing
     log_locked();
 
-    if (!latch_allows()) {
+    if (!latch_allows(latch_wanted || pair.right != nullptr)) {
         return false;
     }
 
@@ -2077,8 +2105,7 @@ bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left
         std::copy(g_map, g_map + 8, map);
     }
 
-    // this frame's eye pair, new since the last pass
-    if (g_pair.seq == 0 || g_pair.seq == g_pass.pair_seq_used) {
+    if (pair.right == nullptr) {  // no eye pair in this frame
         ++g_count.no_pair;
         return false;
     }
@@ -2088,13 +2115,13 @@ bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left
         return false;
     }
 
-    const auto li = g_capture.find(g_pair.left);
-    const auto ri = g_capture.find(g_pair.right);
+    const auto li = g_capture.find(pair.left);
+    const auto ri = g_capture.find(pair.right.Get());
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     uint64_t total{};
 
     if (li == g_capture.end() || ri == g_capture.end() || li->second.res == nullptr || ri->second.res == nullptr ||
-        !stencil_footprint(dev.Get(), g_pair.right, fp, total) || li->second.size != total || ri->second.size != total ||
+        !stencil_footprint(dev.Get(), pair.right.Get(), fp, total) || li->second.size != total || ri->second.size != total ||
         total / 4 > UINT_MAX) {
         ++g_count.size_mismatch;
         return false;
@@ -2203,7 +2230,6 @@ bool render(ID3D12CommandQueue* queue, ID3D12Resource* ui, ID3D12Resource** left
     }
 
     slot.fence_value = ++g_pass.fence_value;
-    g_pass.pair_seq_used = g_pair.seq;
 
     if (++g_pass.frames_done == LATCH_FRAMES && g_latch_state == 1) {
         g_latch_fence = slot.fence_value;  // the latch clears once this pass has completed
