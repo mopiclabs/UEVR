@@ -7,6 +7,7 @@
 #include <utility/Thread.hpp>
 
 #include "Framework.hpp"
+#include "mods/vr/HudCutoutPerEye.hpp"
 
 void startup_thread(HMODULE poc_module) {
     g_framework = std::make_unique<Framework>(poc_module);
@@ -22,6 +23,7 @@ BOOL APIENTRY DllMain(HANDLE handle, DWORD reason, LPVOID reserved) {
     // waits on those threads forever (TEKKEN 8 stayed in ~TextureContext -> dxgi -> Intel driver after quitting).
     // The OS reclaims everything anyway: leave the framework alone.
     if (reason == DLL_PROCESS_DETACH && reserved != nullptr) {
+        hud_cutout_per_eye::on_process_exit();  // a clean quit: not a crash for the HUD cut-out latch
         (void)g_framework.release();
     }
 

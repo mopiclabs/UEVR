@@ -20,6 +20,7 @@
 #include "mods/vr/PerfLog.hpp"
 #include "render/D3D12Diagnostics.hpp"
 #include "render/ShaderOverrideRegistry.hpp"
+#include "mods/vr/HudCutoutPerEye.hpp"
 
 #include "D3D12Hook.hpp"
 
@@ -1243,6 +1244,11 @@ HRESULT WINAPI D3D12Hook::create_graphics_pipeline_state(
     const auto result = original(device, desc, riid, pipeline_state);
     note_pipeline_state_creation(create_start);
 
+    if (SUCCEEDED(result) && pipeline_state != nullptr && *pipeline_state != nullptr && riid == __uuidof(ID3D12PipelineState) &&
+        hud_cutout_per_eye::in_game()) {
+        hud_cutout_per_eye::on_graphics_pso_created(static_cast<ID3D12PipelineState*>(*pipeline_state), desc);
+    }
+
     auto& shader_registry = render::ShaderOverrideRegistry::get();
     if (shader_registry.should_track_d3d12_pipelines() &&
         SUCCEEDED(result) &&
@@ -1279,6 +1285,11 @@ HRESULT WINAPI D3D12Hook::create_pipeline_state(
     const auto result = original(device, desc, riid, pipeline_state);
     note_pipeline_state_creation(create_start);
 
+    if (SUCCEEDED(result) && pipeline_state != nullptr && *pipeline_state != nullptr && riid == __uuidof(ID3D12PipelineState) &&
+        hud_cutout_per_eye::in_game()) {
+        hud_cutout_per_eye::on_stream_pso_created(static_cast<ID3D12PipelineState*>(*pipeline_state), desc);
+    }
+
     auto& shader_registry = render::ShaderOverrideRegistry::get();
     if (shader_registry.should_track_d3d12_pipelines() &&
         SUCCEEDED(result) &&
@@ -1313,6 +1324,9 @@ void WINAPI D3D12Hook::create_render_target_view(
     }
 
     render::D3D12Diagnostics::get().register_rtv_descriptor("D3D12Hook::CreateRenderTargetView", resource, descriptor);
+    if (hud_cutout_per_eye::in_game()) {
+        hud_cutout_per_eye::on_rtv_created(resource, desc, descriptor);
+    }
 }
 
 void WINAPI D3D12Hook::create_depth_stencil_view(
@@ -1332,6 +1346,9 @@ void WINAPI D3D12Hook::create_depth_stencil_view(
     }
 
     render::D3D12Diagnostics::get().register_dsv_descriptor("D3D12Hook::CreateDepthStencilView", resource, descriptor);
+    if (hud_cutout_per_eye::in_game()) {
+        hud_cutout_per_eye::on_dsv_created(resource, descriptor);
+    }
 }
 
 void WINAPI D3D12Hook::set_pipeline_state(ID3D12GraphicsCommandList* command_list, ID3D12PipelineState* pipeline_state) {
@@ -1361,6 +1378,12 @@ void WINAPI D3D12Hook::set_pipeline_state(ID3D12GraphicsCommandList* command_lis
 
     if (original == nullptr) {
         return;
+    }
+
+    // VR_GameHUDCharacterCutouts "Cut out for each eye" sees the game's own pipeline (custom depth, Slate draws). The mode
+    // is only ever on in TEKKEN 8 (in_game()).
+    if (hud_cutout_per_eye::mode_on()) {
+        hud_cutout_per_eye::on_pso_bound(command_list, pipeline_state);
     }
 
     auto& shader_registry = render::ShaderOverrideRegistry::get();
@@ -1402,7 +1425,11 @@ bool D3D12Hook::hook_execute_command_lists(ID3D12CommandQueue* queue) {
 
 void WINAPI D3D12Hook::execute_command_lists(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     if (const auto original = g_original_execute_command_lists.load(std::memory_order_acquire); original != nullptr) {
-        original(queue, count, lists);
+        if (!g_internal_execute && hud_cutout_per_eye::mode_on()) {
+            hud_cutout_per_eye::execute(queue, count, lists, original);
+        } else {
+            original(queue, count, lists);
+        }
     }
 
     if (g_internal_execute) {
