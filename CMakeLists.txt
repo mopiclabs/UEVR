@@ -2116,6 +2116,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/Pre57SlateDiscovery.hpp"
 	"src/mods/vr/Pre57SlateSafety.hpp"
 	"src/mods/vr/RenderTargetPoolHook.hpp"
+	"src/mods/vr/RtBindingGuard.hpp"
 	"src/mods/vr/RtSceneShare.hpp"
 	"src/mods/vr/SWZeroCompanyBinary.hpp"
 	"src/mods/vr/SatisfactoryModular.hpp"
