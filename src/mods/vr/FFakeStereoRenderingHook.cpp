@@ -30745,7 +30745,7 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
     }
 
     const auto frame_count = *(uint32_t*)((uintptr_t)&view_family + SceneViewExtensionAnalyzer::frame_count_offset);
-    uevr::rt_share::on_family_render(frame_count, reinterpret_cast<uintptr_t>(view_family.get_render_target()));
+    uevr::rt_share::on_family_render(frame_count, reinterpret_cast<uintptr_t>(view_family.get_render_target()), g_framework->is_dx12());
     // VR_NativeStereoFixShareGlobalDistanceField (vr/GdfShare.hpp): exchange the GDF blocks back after the previous
     // family's render, and exchange them for the right eye's family when the game thread chose to share.
     uevr::gdf_share::on_family_render(vr->get_debug_share_gdf_fail_verify(),

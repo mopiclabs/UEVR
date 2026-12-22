@@ -17,16 +17,24 @@
 // RHICreateRayTracingScene is the FDynamicRHI slot that constructs objects of the scene class seen in those builds.
 // Mode 1 only observes and checks the per-frame invariants; mode 2 shares, after mode 1's checks passed for
 // kValidationFrames frame pairs in the same session, and goes back to observing on any violation.
+//
+// The binding guard (RtBindingGuard.hpp) uses the same discovery and two of these hooks, whatever the option says and
+// with or without the Native Stereo Fix: RHICreateRayTracingScene tells it how many instances each scene has, and
+// RHISetRayTracingHitGroups leaves out the bindings that go past a scene's end. Where the discovery fails, neither the
+// guard nor the share does anything (one log line says why).
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -40,6 +48,9 @@
 #include <sdk/CVar.hpp>
 #include <sdk/ConsoleManager.hpp>
 #include <sdk/DynamicRHI.hpp>
+#include <sdk/Utility.hpp>
+
+#include "RtBindingGuard.hpp"
 
 namespace uevr::rt_share {
 // 3 = in-run A/B: shares in even 10-second windows of QPC time and observes in odd ones (abcpu.py <cell> 10).
@@ -67,10 +78,29 @@ struct SceneState {
     std::vector<std::pair<uintptr_t, uintptr_t>> left_dispatches{};  // (pipeline, ray generation shader) the left dispatched
 };
 
+// The binding guard's own state (see RtBindingGuard.hpp).
+struct Guard {
+    std::atomic<bool> install_started{false};
+    std::mutex mtx{};
+    rt_guard::Scenes scenes{};
+
+    // since the last log line, and since the start
+    struct Counts {
+        uint64_t lists{}, lists_past_end{}, bindings{}, bindings_dropped{}, lists_not_acted_on{};
+    };
+    Counts recent{}, total{};
+    uint32_t last_max_instance{}, last_instances{};       // of the latest list past the end
+    std::chrono::steady_clock::time_point last_log{};
+};
+
 struct State {
     std::mutex install_mtx{};
     std::atomic<int32_t> mode{0};
-    std::atomic<bool> context_hooked{false};
+    Guard guard{};
+    std::vector<uintptr_t> context_slots{};      // the build slot of every context vtable (install_mtx)
+    bool hook_single{}, hook_dispatch_slot{};    // which of the optional context slots the share may hook (install_mtx)
+    std::atomic<bool> guard_hooked{false};       // the context slots the guard needs (build, hit groups)
+    std::atomic<bool> context_hooked{false};     // the ones only the share needs
     std::atomic<bool> create_hooked{false};
     std::atomic<bool> failed{false};
 
@@ -260,6 +290,76 @@ inline void note_violation(const char* why) {
     }
 }
 
+// --- The binding guard ---
+
+// Render thread: a scene was created with this many instances (nullopt: not known).
+inline void guard_note_scene(uintptr_t scene, std::optional<uint32_t> instances) {
+    auto& g = state().guard;
+    std::scoped_lock _{g.mtx};
+    g.scenes.note(scene, instances);
+}
+
+// At most one line in 10 s, and only when a list went past the end since the last one.
+inline void guard_log_locked(Guard& g) {
+    if (g.recent.lists_past_end == 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g.last_log < std::chrono::seconds{10}) {
+        return;
+    }
+    g.last_log = now;
+    g.total.lists_past_end += g.recent.lists_past_end;
+    g.total.bindings_dropped += g.recent.bindings_dropped;
+    SPDLOG_INFO("[RtGuard] {} of {} hit group lists went past the end of their ray tracing scene: {} of their {} bindings left out"
+        " ({} lists not acted on), latest: instance {} in a scene of {}; since the start {} lists, {} bindings",
+        g.recent.lists_past_end, g.recent.lists, g.recent.bindings_dropped, g.recent.bindings, g.recent.lists_not_acted_on,
+        g.last_max_instance, g.last_instances, g.total.lists_past_end, g.total.bindings_dropped);
+    g.recent = {};
+}
+
+// RHI thread: the game's RHISetRayTracingHitGroups without the bindings that go past the scene's end. The original
+// waits for the workers it hands the list to, so a list of our own only has to live until it returns.
+inline void guarded_set_hit_groups(void* ctx, uintptr_t scene, uintptr_t pipeline, uintptr_t num, uintptr_t bindings, uintptr_t a6) {
+    auto& s = state();
+    const auto original = [&](uintptr_t list_size, uintptr_t list_data) {
+        ((void (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig_set_hit_groups)(
+            ctx, scene, pipeline, list_size, list_data, a6);
+    };
+    const auto count = (uint32_t)num;   // a 32-bit argument: the register's upper half is undefined
+    if (count == 0 || count > rt_guard::kMaxBindings || !readable((const void*)bindings, count * sizeof(rt_guard::Binding))) {
+        original(num, bindings);
+        return;
+    }
+    const std::span<const rt_guard::Binding> list{(const rt_guard::Binding*)bindings, count};
+    const auto max_instance = rt_guard::max_instance(list);
+    rt_guard::Verdict verdict{};
+    {
+        auto& g = s.guard;
+        std::scoped_lock _{g.mtx};
+        verdict = g.scenes.check(scene, list, max_instance);
+        if (verdict.became_active) {
+            SPDLOG_INFO("[RtGuard] Active: {} hit group lists had every instance in their ray tracing scene", rt_guard::Trust::kOrdinaryLists);
+        }
+        if (verdict.known) {
+            ++g.recent.lists;
+        }
+        if (verdict.past_end) {
+            ++g.recent.lists_past_end;
+            g.recent.bindings += count;
+            g.last_max_instance = max_instance;
+            g.last_instances = verdict.instances;
+            if (verdict.act) {
+                g.recent.bindings_dropped += count - verdict.kept.size();
+            } else {
+                ++g.recent.lists_not_acted_on;
+            }
+            guard_log_locked(g);
+        }
+    }
+    verdict.bind(list, [&](std::span<const rt_guard::Binding> to_bind) { original(to_bind.size(), (uintptr_t)to_bind.data()); });
+}
+
 // --- RHI thread (command context vtable) ---
 
 inline void hook_build(void* ctx, uintptr_t scene, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6) {
@@ -335,7 +435,7 @@ inline void hook_set_hit_groups(void* ctx, uintptr_t scene, uintptr_t pipeline, 
             }
         }
     }
-    ((void (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig_set_hit_groups)(ctx, scene, pipeline, num, bindings, a6);
+    guarded_set_hit_groups(ctx, scene, pipeline, num, bindings, a6);
 }
 
 using SetHitGroupFn = void (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
@@ -402,7 +502,9 @@ inline void hook_dispatch(void* ctx, uintptr_t pipeline, uintptr_t ray_gen, uint
 inline void** hook_create(void* rhi, void** ret, const void* initializer) {
     auto& s = state();
     const auto mode = (Mode)s.mode.load();
-    const auto instances = readable(initializer, 16) ? *(const uint32_t*)((uintptr_t)initializer + 8) : 0u;
+    const auto instance_count = readable(initializer, 16) ?
+        std::optional{*(const uint32_t*)((uintptr_t)initializer + 8)} : std::nullopt;
+    const auto instances = instance_count.value_or(0);
     ++s.creates_in_family;
 
     if (s.role == Role::Right && s.left_scene != 0 && s.left_scene_frame == s.role_frame && s.creates_in_family == 1) {
@@ -444,6 +546,7 @@ inline void** hook_create(void* rhi, void** ret, const void* initializer) {
 
     auto* result = ((void** (*)(void*, void**, const void*))s.orig_create)(rhi, ret, initializer);
     const auto scene = (uintptr_t)*result;
+    guard_note_scene(scene, instance_count);
 
     if (s.role == Role::Right && scene != 0 && s.creates_in_family == 1) {
         std::scoped_lock _{s.scenes_mtx};
@@ -512,6 +615,181 @@ inline void close_pair() {
     s.pair_left_creates = s.pair_right_creates = 0;
     last_pipeline_mismatch = pipeline_mismatch;
 }
+
+// Runs one step of the installation. An exception (PointerHook throws when a vtable's page cannot be made writable) must
+// not reach the game's thread or end ours: it turns the installation off instead, with one log line. False then.
+template <typename Step>
+inline bool install_step(Step&& step) {
+    auto& s = state();
+    const auto failed = [&](const char* why) {
+        s.failed = true;
+        SPDLOG_WARN("[RtShare] Installing the hooks failed ({}); {}", why,
+            s.create_hooked ? "share off" : "share and binding guard off");
+    };
+    try {
+        step();
+        return true;
+    } catch (const std::exception& e) {
+        failed(e.what());
+    } catch (...) {
+        failed("unknown exception");
+    }
+    return false;
+}
+
+// Finds the context vtable slots (install_mtx held). False, with one log line, where they are not what they should be.
+inline bool find_context_slots_locked() {
+    auto& s = state();
+    if (!s.context_slots.empty()) {
+        return true;
+    }
+    if (s.failed) {
+        return false;
+    }
+    constexpr auto kBuildThunk = "48 8B C2 41 B8 04 00 00 00 48 8B D1 48 8B C8 E9";
+    const auto module = utility::get_executable();
+    const auto end = (uintptr_t)module + utility::get_module_size(module).value_or(0);
+    const auto thunk = utility::scan(module, kBuildThunk);
+    if (!thunk || utility::scan(*thunk + 1, end - (*thunk + 1), kBuildThunk)) {
+        SPDLOG_WARN("[RtShare] RHIBuildAccelerationStructure(Scene) thunk not found or not unique; share and binding guard off");
+        s.failed = true;
+        return false;
+    }
+    s.build_thunk = *thunk;
+    std::vector<uintptr_t> slots{};
+    for (auto cursor = (uintptr_t)module;;) {
+        const auto slot = utility::scan_ptr(cursor, end - cursor, *thunk);
+        if (!slot) {
+            break;
+        }
+        slots.push_back(*slot);
+        cursor = *slot + 8;
+    }
+    if (slots.empty()) {
+        SPDLOG_WARN("[RtShare] No context vtable slot holds the TLAS build thunk {:x}; share and binding guard off", *thunk);
+        s.failed = true;
+        return false;
+    }
+
+    // Interface neighbours: SetRayTracingHitGroups and SetRayTracingMissShader both start by looking up the
+    // scene's shader table for the pipeline (the same callee).
+    const auto slot0 = slots.front();
+    const auto fn = [](uintptr_t slot) { return *(uintptr_t*)slot; };
+    const auto hit_groups_call = first_call(fn(slot0 + 8 * kSetHitGroupsSlotDelta));
+    const auto miss_call = first_call(fn(slot0 + 8 * kSetMissSlotDelta));
+    const auto hit_group_call = first_call(fn(slot0 + 8 * kSetHitGroupSlotDelta));
+    if (!hit_groups_call || !miss_call || *hit_groups_call != *miss_call) {
+        SPDLOG_WARN("[RtShare] Context slots +{} / +{} do not share the shader table lookup ({:x} / {:x}); share and binding guard off",
+            kSetHitGroupsSlotDelta, kSetMissSlotDelta, hit_groups_call.value_or(0), miss_call.value_or(0));
+        s.failed = true;
+        return false;
+    }
+    const bool hook_single = hit_group_call && *hit_group_call == *miss_call;
+    // RHIRayTraceDispatch also starts with the shader table lookup (scene, pipeline). Optional: without it the
+    // right eye's frame with a pipeline the left did not use keeps empty hit groups.
+    const auto dispatch_call = first_call(fn(slot0 + 8 * kDispatchSlotDelta));
+    bool hook_dispatch_slot = dispatch_call && *dispatch_call == *miss_call;
+    for (const auto slot : slots) {
+        if (fn(slot + 8 * kDispatchSlotDelta) != fn(slot0 + 8 * kDispatchSlotDelta)) {
+            hook_dispatch_slot = false;   // optional: share without the redirect
+        }
+    }
+
+    for (const auto slot : slots) {
+        for (const auto delta : {0, kClearSlotDelta, kSetHitGroupsSlotDelta, kSetHitGroupSlotDelta}) {
+            if (fn(slot + 8 * delta) != fn(slot0 + 8 * delta)) {
+                SPDLOG_WARN("[RtShare] Context vtables {:x} and {:x} differ at +{}; share and binding guard off", slot0, slot, delta);
+                s.failed = true;
+                return false;
+            }
+        }
+    }
+
+    for (const auto slot : slots) {
+        SPDLOG_INFO("[RtShare] Context vtable slot {:x}: build {:x}, clear {:x}, hit groups {:x}, hit group {:x}{}, dispatch {:x}{}",
+            slot, fn(slot), fn(slot + 8 * kClearSlotDelta), fn(slot + 8 * kSetHitGroupsSlotDelta),
+            fn(slot + 8 * kSetHitGroupSlotDelta), hook_single ? "" : " (not hooked: no shader table lookup)",
+            fn(slot + 8 * kDispatchSlotDelta), hook_dispatch_slot ? "" : " (not hooked: no shader table lookup)");
+    }
+    s.hook_single = hook_single;
+    s.hook_dispatch_slot = hook_dispatch_slot;
+    s.context_slots = std::move(slots);
+    return true;
+}
+
+inline void hook_context_slots_locked(bool for_share) {
+    auto& s = state();
+    if (s.failed || !find_context_slots_locked()) {
+        return;
+    }
+    const auto hook = [&](uintptr_t slot, void*& original, void* replacement) {
+        original = *(void**)slot;
+        s.hooks.push_back(std::make_unique<PointerHook>((void**)slot, replacement));
+    };
+    if (!s.guard_hooked) {
+        for (const auto slot : s.context_slots) {
+            hook(slot, s.orig_build, (void*)&hook_build);
+            hook(slot + 8 * kSetHitGroupsSlotDelta, s.orig_set_hit_groups, (void*)&hook_set_hit_groups);
+        }
+        s.guard_hooked = true;
+    }
+    if (for_share && !s.context_hooked) {
+        for (const auto slot : s.context_slots) {
+            if (s.hook_dispatch_slot) {
+                hook(slot + 8 * kDispatchSlotDelta, s.orig_dispatch, (void*)&hook_dispatch);
+            }
+            hook(slot + 8 * kClearSlotDelta, s.orig_clear, (void*)&hook_clear);
+            if (s.hook_single) {
+                hook(slot + 8 * kSetHitGroupSlotDelta, s.orig_set_hit_group, (void*)&hook_set_hit_group);
+            }
+        }
+        s.context_hooked = true;
+    }
+}
+
+// Hooks the context slots the binding guard needs and, for the share, the others (install_mtx held).
+inline void install_context_hooks_locked(bool for_share) {
+    auto& hooks = state().hooks;
+    const auto before = hooks.size();
+    if (!install_step([&] { hook_context_slots_locked(for_share); })) {
+        hooks.resize(before);   // takes the ones this attempt placed out again
+    }
+}
+
+// Worker thread, once: searching the executable takes too long for the render thread.
+inline void install_guard() {
+    auto& s = state();
+    auto version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
+    if (version == "0.00") {
+        const auto v = sdk::get_file_version_info();
+        version = std::to_string(HIWORD(v.dwFileVersionMS)) + "." + std::to_string(LOWORD(v.dwFileVersionMS));
+    }
+    if (!version.starts_with("4.26") && !version.starts_with("4.27")) {
+        SPDLOG_INFO("[RtGuard] Engine {}: the ray tracing binding guard is for UE 4.26/4.27", version);
+        return;
+    }
+    std::scoped_lock _{s.install_mtx};
+    install_context_hooks_locked(false);
+    if (s.guard_hooked) {
+        SPDLOG_INFO("[RtGuard] Checking the hit group lists of ray tracing scenes");
+    }
+}
+
+// Render thread, at the start of every view family's render.
+inline void guard_on_family_render(bool dx12) {
+    auto& s = state();
+    if (!dx12) {
+        return;
+    }
+    if (!s.guard.install_started.exchange(true)) {
+        install_step([] { std::thread{[] { install_step(install_guard); }}.detach(); });
+    }
+    if (!s.create_hooked && !s.failed && s.guard_hooked && s.scene_vtable.load() != 0) {
+        install_create_hook();
+    }
+    std::scoped_lock _{s.guard.mtx};
+    guard_log_locked(s.guard);
+}
 }  // namespace detail
 
 // Game thread, just before the left family's BeginRenderingViewFamily when the right eye will follow in this frame.
@@ -537,91 +815,9 @@ inline void on_left_submission(int32_t mode, uintptr_t left_target, uintptr_t ri
     s.current_intent = intent;
     ++s.left_seq;
 
-    if (!s.context_hooked) {
+    if (!s.context_hooked && !s.failed) {
         std::scoped_lock _{s.install_mtx};
-        if (!s.context_hooked && !s.failed) {
-            const auto module = utility::get_executable();
-            const auto thunk = utility::scan(module, "48 8B C2 41 B8 04 00 00 00 48 8B D1 48 8B C8 E9");
-            if (!thunk || utility::scan(*thunk + 1, utility::get_module_size(module).value_or(0) - (*thunk + 1 - (uintptr_t)module),
-                "48 8B C2 41 B8 04 00 00 00 48 8B D1 48 8B C8 E9"))
-            {
-                SPDLOG_WARN("[RtShare] RHIBuildAccelerationStructure(Scene) thunk not found or not unique; off");
-                s.failed = true;
-                return;
-            }
-            s.build_thunk = *thunk;
-            std::vector<uintptr_t> slots{};
-            for (auto cursor = (uintptr_t)module;;) {
-                const auto end = (uintptr_t)module + utility::get_module_size(module).value_or(0);
-                const auto slot = utility::scan_ptr(cursor, end - cursor, *thunk);
-                if (!slot) {
-                    break;
-                }
-                slots.push_back(*slot);
-                cursor = *slot + 8;
-            }
-            if (slots.empty()) {
-                SPDLOG_WARN("[RtShare] No context vtable slot holds the TLAS build thunk {:x}; off", *thunk);
-                s.failed = true;
-                return;
-            }
-
-            // Interface neighbours: SetRayTracingHitGroups and SetRayTracingMissShader both start by looking up the
-            // scene's shader table for the pipeline (the same callee).
-            const auto slot0 = slots.front();
-            const auto fn = [](uintptr_t slot) { return *(uintptr_t*)slot; };
-            const auto hit_groups_call = first_call(fn(slot0 + 8 * kSetHitGroupsSlotDelta));
-            const auto miss_call = first_call(fn(slot0 + 8 * kSetMissSlotDelta));
-            const auto hit_group_call = first_call(fn(slot0 + 8 * kSetHitGroupSlotDelta));
-            if (!hit_groups_call || !miss_call || *hit_groups_call != *miss_call) {
-                SPDLOG_WARN("[RtShare] Context slots +{} / +{} do not share the shader table lookup ({:x} / {:x}); off",
-                    kSetHitGroupsSlotDelta, kSetMissSlotDelta, hit_groups_call.value_or(0), miss_call.value_or(0));
-                s.failed = true;
-                return;
-            }
-            const bool hook_single = hit_group_call && *hit_group_call == *miss_call;
-            // RHIRayTraceDispatch also starts with the shader table lookup (scene, pipeline). Optional: without it the
-            // right eye's frame with a pipeline the left did not use keeps empty hit groups.
-            const auto dispatch_call = first_call(fn(slot0 + 8 * kDispatchSlotDelta));
-            bool hook_dispatch_slot = dispatch_call && *dispatch_call == *miss_call;
-            for (const auto slot : slots) {
-                if (fn(slot + 8 * kDispatchSlotDelta) != fn(slot0 + 8 * kDispatchSlotDelta)) {
-                    hook_dispatch_slot = false;   // optional: share without the redirect
-                }
-            }
-
-            for (const auto slot : slots) {
-                for (const auto delta : {0, kClearSlotDelta, kSetHitGroupsSlotDelta, kSetHitGroupSlotDelta}) {
-                    if (fn(slot + 8 * delta) != fn(slot0 + 8 * delta)) {
-                        SPDLOG_WARN("[RtShare] Context vtables {:x} and {:x} differ at +{}; off", slot0, slot, delta);
-                        s.failed = true;
-                        return;
-                    }
-                }
-            }
-
-            for (const auto slot : slots) {
-                SPDLOG_INFO("[RtShare] Context vtable slot {:x}: build {:x}, clear {:x}, hit groups {:x}, hit group {:x}{}, dispatch {:x}{}",
-                    slot, fn(slot), fn(slot + 8 * kClearSlotDelta), fn(slot + 8 * kSetHitGroupsSlotDelta),
-                    fn(slot + 8 * kSetHitGroupSlotDelta), hook_single ? "" : " (not hooked: no shader table lookup)",
-                    fn(slot + 8 * kDispatchSlotDelta), hook_dispatch_slot ? "" : " (not hooked: no shader table lookup)");
-                if (hook_dispatch_slot) {
-                    s.orig_dispatch = (void*)fn(slot + 8 * kDispatchSlotDelta);
-                    s.hooks.push_back(std::make_unique<PointerHook>((void**)(slot + 8 * kDispatchSlotDelta), (void*)&hook_dispatch));
-                }
-                s.orig_build = (void*)fn(slot);
-                s.orig_clear = (void*)fn(slot + 8 * kClearSlotDelta);
-                s.orig_set_hit_groups = (void*)fn(slot + 8 * kSetHitGroupsSlotDelta);
-                s.hooks.push_back(std::make_unique<PointerHook>((void**)slot, (void*)&hook_build));
-                s.hooks.push_back(std::make_unique<PointerHook>((void**)(slot + 8 * kClearSlotDelta), (void*)&hook_clear));
-                s.hooks.push_back(std::make_unique<PointerHook>((void**)(slot + 8 * kSetHitGroupsSlotDelta), (void*)&hook_set_hit_groups));
-                if (hook_single) {
-                    s.orig_set_hit_group = (void*)fn(slot + 8 * kSetHitGroupSlotDelta);
-                    s.hooks.push_back(std::make_unique<PointerHook>((void**)(slot + 8 * kSetHitGroupSlotDelta), (void*)&hook_set_hit_group));
-                }
-            }
-            s.context_hooked = true;
-        }
+        install_context_hooks_locked(true);
     }
 
     if (!s.create_hooked && s.scene_vtable.load() != 0) {
@@ -640,10 +836,11 @@ inline void on_right_submitted() {
 }
 
 // Render thread, at the start of every view family's render (UEVR's PreRenderViewFamily_RenderThread).
-inline void on_family_render(uint32_t frame, uintptr_t target) {
+inline void on_family_render(uint32_t frame, uintptr_t target, bool dx12) {
     using namespace detail;
     auto& s = state();
-    if (s.mode.load() == 0 || !s.create_hooked) {
+    guard_on_family_render(dx12);
+    if (s.mode.load() == 0 || !s.create_hooked || !s.context_hooked) {
         // Turned off at run time: let go of a left scene still waiting for its right eye (its held clear is then
         // done by the scene's destructor).
         if (s.left_scene_ref) {
@@ -727,14 +924,16 @@ inline void install_create_hook() {
         }
     }
     if (found.size() != 1) {
-        SPDLOG_WARN("[RtShare] RHICreateRayTracingScene: {} FDynamicRHI slots construct the scene class {:x}; off",
+        SPDLOG_WARN("[RtShare] RHICreateRayTracingScene: {} FDynamicRHI slots construct the scene class {:x}; share and binding guard off",
             found.size(), scene_vtable);
         s.failed = true;
         return;
     }
     const auto entry = vtable + 8 * found[0];
     s.orig_create = (void*)*(uintptr_t*)entry;
-    s.hooks.push_back(std::make_unique<PointerHook>((void**)entry, (void*)&hook_create));
+    if (!install_step([&] { s.hooks.push_back(std::make_unique<PointerHook>((void**)entry, (void*)&hook_create)); })) {
+        return;
+    }
     s.create_hooked = true;
     SPDLOG_INFO("[RtShare] RHICreateRayTracingScene = FDynamicRHI slot {} ({:x}); observing frame pairs", found[0], (uintptr_t)s.orig_create);
 }
@@ -772,7 +971,7 @@ inline bool right_eye_shares_this_frame() {
 // the right eye's submission only (render-thread safe, like the other second-submission holds) leaves that list nearly
 // empty: Hogwarts Legacy's r.RayTracing.Culling.MinDistance (an engine extension) culls everything; on a stock
 // 4.26/4.27 renderer, r.RayTracing.Culling 1 with radius 0 and angle 180 culls everything behind the camera.
-// Hogwarts Legacy 4.27, blade18 2026-11-06: render thread -1.5 ms, RHI thread -1.2 ms per frame on top of the share,
+// Hogwarts Legacy 4.27, one test PC, 2026-11-06: render thread -1.5 ms, RHI thread -1.2 ms per frame on top of the share,
 // eyes unchanged.
 class RightGatherCullHold {
 public:
