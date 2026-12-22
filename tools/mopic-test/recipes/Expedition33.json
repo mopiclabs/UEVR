@@ -10,7 +10,7 @@
     "main_menu": {"image": "main_menu.png", "region": [616, 652, 58, 32], "threshold": 0.8},
     "continue_selected": {"image": "continue_selected.png", "region": [600, 532, 84, 24], "threshold": 0.8},
     "load_game": {"image": "load_game.png", "region": [84, 44, 146, 34], "threshold": 0.8},
-    "load_confirm": {"image": "load_confirm.png", "region": [518, 320, 246, 36], "threshold": 0.8},
+    "load_confirm": {"image": "load_confirm.png", "region": [518, 320, 246, 36], "threshold": 0.8, "margin": 8},
     "pause_menu": {"image": "pause_menu.png", "region": [110, 96, 190, 132], "threshold": 0.8},
     "quit_confirm": {"image": "quit_confirm.png", "region": [488, 320, 306, 36], "threshold": 0.8},
     "dialog_ok_selected": {"image": "dialog_ok_selected.png", "region": [484, 360, 162, 42], "threshold": 0.8}

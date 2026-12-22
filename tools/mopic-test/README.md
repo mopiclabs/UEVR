@@ -377,7 +377,7 @@ sideways (48 left/right, still 8 up/down; scaled with `max_width`, 40 at 1280). 
   `mopic-openxr-service.exe` and reads that process's own environment (whoever started it: runexp's `svc_env`, a
   hand start, the Hub). `MOPIC_AUTOCONV_GUARD` set and not `off` (`on`, a preset name), or a
   `MOPIC_AUTOCONV_GUARD_FILE`, counts as on; `MOPIC_AUTOCONV_UI_FOLLOW` is logged. A service started after the
-  pilot is picked up at the next such step. An environment it can't read counts as off (pilot.log says so); any
+  pilot is picked up at the next such step. An environment it can't read counts as off (pilot.log says so) and is tried again at the next such step; any
   error there means no shift, never a failed run. The read opens the service with the least access that does it
   (query-limited + VM read, same user, no debug privilege). It is the fallback: a runner that knows the service's
   settings should pass `-UiShift 40` (or `0`) itself, and then the pilot never looks at the service.
@@ -387,7 +387,14 @@ sideways (48 left/right, still 8 up/down; scaled with `max_width`, 40 at 1280). 
   December pilot screenshots at `--ui-shift 40` found Wukong's load dialog matching `new_round` (0.89, 35 px; the
   route checks `"if": "new_round"` right after it), the new-round dialog matching `quit_confirm` (0.81, 27 px) and
   Stray's main menu matching `pause_menu` (its ENTER hint, 0.98, 16 px); those are pinned in their recipes. Run the
-  matrix with `--ui-shift 40` after adding or re-recording a checkpoint.
+  matrix with `--ui-shift 40` after adding or re-recording a checkpoint, over the screenshots of all the game's
+  recipes: scoring each screenshot only against its own run's recipe missed Expedition33's `load_confirm` on the
+  quit dialog (0.62 -> 0.85) and Tekken's `aq_skip_confirm` on the leave dialog (0.79 -> 0.84), pinned too.
+- A one-colour reference (`ending_black`, `dialog_band`) needs its own `"margin"`: it has no detail to find a shift
+  by, so a wider search only matches more screens. Next to the screen's edge it also slides off the picture, which
+  reads as black: Stray's menus matched `ending_black` (0.986 -> 0.997, threshold 0.995). selftest_robust checks it.
+- Not used for screens read from the game's own window (a `"source": "window"` recipe, `-NoInject`): only the
+  runtime's output is drawn shifted. That holds for `-UiShift` and the recipe's `"ui_shift"` too (pilot.log says so).
 - First that applies: a checkpoint's own `"margin"` (as written, never widened); `run --ui-shift N`
   (`run-test -UiShift N`; `0` = never); the recipe's `"ui_shift": N`; the service.
 - With the guard off nothing changes: the same scores and the same pilot.log as before. With it on, pilot.log gets a
@@ -405,7 +412,9 @@ Opt-in (`run --look-on-miss S`, `run-test -LookOnMiss S`; off by default): on th
 `look-answer.json` naming one input. It presses it, waits 2 s and checks the screen once more: there = the run goes
 on (pilot.log `reached <cp> after the look`), not there = the failure as before (`FAILED-after-look.png`). No
 answer in time, an answer with another `id` or an input not on the list = the failure as before. A run without a
-miss never gets there: no file, no wait. Once per run; never for a dialog step or a recipe error.
+miss never gets there: no file, no wait. Once per run; never for a dialog step or a recipe error. A request left
+open by a pilot that was killed while it waited is over at its `deadline` (`look wait` / `look answer` ignore it),
+and the next run with looks on in that folder closes it (`"outcome": "pilot_died"`).
 
 - Allowed inputs (the request's `allowed`): `none`, `esc`, the arrow keys, the failing step's own input (its
   `press` key, `click` / `move` at its own point) and the recipe's `"look_inputs"` (key names, e.g.

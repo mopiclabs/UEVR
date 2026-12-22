@@ -157,6 +157,36 @@ check("checkpoint_margin: shift 40 -> 48 sideways, 8 up/down", gamepilot.checkpo
 check("checkpoint_margin: a highlight checkpoint is never widened",
       gamepilot.checkpoint_margin({"mode": "highlight"}, 40) == 8)
 
+# --- one-colour references: the wider search finds nothing in them and slides them off the screen's edge
+black_ref, black_reg = Image.new("RGB", (60, 520)), [0, 100, 60, 520]
+menu = Image.new("RGB", (1280, 720), (1, 1, 1))                 # a dark menu, not the pure black of a fade
+s8, s40 = (gamepilot.match_score(menu, black_ref, black_reg, m) for m in (8, ui))
+check("a black reference at the screen's edge: the wider search does match a dark menu better (why it is pinned)",
+      s40 > s8, (s8, s40))
+widened, flat_seen = [], []
+recipes_dir = os.path.join(TOOLS, "recipes")
+for fn in sorted(os.listdir(recipes_dir)):
+    if not fn.endswith(".json"):
+        continue
+    path = os.path.join(recipes_dir, fn)
+    rec = gamepilot.load_recipe(path)
+    for name, cp in rec["checkpoints"].items():
+        image = os.path.join(gamepilot.checkpoint_dir(path, rec), cp["image"])
+        if not os.path.exists(image):                           # a draft recipe's "todo" checkpoint
+            continue
+        with Image.open(image) as im:
+            lo, hi = im.convert("L").getextrema()
+        if hi - lo <= 12:
+            flat_seen.append(f"{fn}:{name}")
+            if gamepilot.checkpoint_margin(cp, 40) != gamepilot.checkpoint_margin(cp, 0):
+                widened.append(f"{fn}:{name}")
+check(f"recipes: no one-colour reference is widened by the UI shift ({len(flat_seen)} looked at)",
+      not widened and "Stray-ending.json:ending_black" in flat_seen, (widened, flat_seen))
+for fn, name in (("Stray-ending.json", "ending_black"), ("Expedition33.json", "load_confirm"),
+                 ("Expedition33-save.json", "load_confirm"), ("Tekken8Demo-arcadequest.json", "aq_skip_confirm")):
+    cp = gamepilot.load_recipe(os.path.join(recipes_dir, fn))["checkpoints"][name]
+    check(f"recipes: {fn} {name} keeps today's search", gamepilot.checkpoint_margin(cp, 40) == 8, cp)
+
 # --- where the shift comes from
 on_env = {"MOPIC_AUTOCONV_GUARD": "on", "MOPIC_MODE": "sbs"}
 svc_on, svc_off = [(11, "monado-service.exe", on_env)], [(12, "monado-service.exe", {"MOPIC_MODE": "sbs"})]
@@ -226,7 +256,7 @@ blank = Image.new("RGB", (1280, 720), (20, 24, 30))
 
 
 def write_recipe(name, extra=None, cp_extra=None, steps=None):
-    recipe = {"game": "selftest", "process": "selftestgame", "source": "window", "max_width": 1280, "images": "r",
+    recipe = {"game": "selftest", "process": "selftestgame", "source": "mopic", "max_width": 1280, "images": "r",
               "checkpoints": {"a": dict({"image": "a.png", "region": region, "threshold": 0.8}, **(cp_extra or {}))},
               "steps": steps or [{"wait_for": "a", "timeout": 0.3, "press": "enter", "every": 5}]}
     recipe.update(extra or {})
@@ -266,7 +296,8 @@ def pilot_run(name, recipe_path, **kw):
     os.makedirs(out, exist_ok=True)
     screens = kw.pop("screens", None)
     after = kw.pop("after_input", None)
-    p = FakePilot("selftestgame", recipe_path, out, status, None, {}, screens=screens, after_input=after, **kw)
+    p = FakePilot("selftestgame", recipe_path, out, status, kw.pop("source", None), {}, screens=screens,
+                  after_input=after, **kw)
     t0 = time.time()
     ok = p.run()
     p.logf.close()
@@ -294,6 +325,64 @@ check("run: a checkpoint's own margin wins over the recipe's ui_shift", st["stat
 ok, st, log, out, _ = pilot_run("noshift", plain, screens=[base], ui_shift=0)
 check("run without a shift: the log line as before (no offset, no ui shift line)",
       st["state"] == "done" and "ui shift" not in log and "dx" not in log and "  reached a (score 1.00)\n" in log, log)
+
+# only for screens read from the runtime's output
+for what, kw in (("a \"window\" recipe", {"recipe_path": write_recipe("win", {"source": "window", "ui_shift": 40})}),
+                 ("-NoInject (--source window) with --ui-shift 40", {"recipe_path": plain, "source": "window", "ui_shift": 40})):
+    ok, st, log, out, _ = pilot_run("window-" + str(len(what)), screens=[shifted(base, 12, 0)], **kw)
+    check(f"run: {what}: the shift is not used, said once", st["state"] == "failed" and "ui_shift" not in st
+          and log.count("not used, the screens are read from the game window") == 1, log[-500:])
+
+# the service lookup: once while its answer stands, again after a read that failed
+real_processes, real_env = gamepilot.processes, gamepilot.process_environment
+answers, reads = [], []
+
+
+def fake_env(pid):
+    reads.append(pid)
+    return answers.pop(0) if len(answers) > 1 else answers[0]
+
+
+gamepilot.processes = lambda: [(77, "monado-service.exe")]
+gamepilot.process_environment = fake_env
+three = [{"wait_for": "a", "timeout": 0.3}] * 3
+try:
+    answers[:] = [None, None, on_env]
+    ok, st, log, out, _ = pilot_run("env-retry", write_recipe("env-retry", steps=three), screens=[base])
+    check("service environment not readable at first: read again at the next steps, then the shift is on",
+          len(reads) == 3 and st.get("ui_shift", {}).get("px") == 40 and log.count("could not read") == 1, (reads, log))
+    reads.clear()
+    answers[:] = [on_env]
+    ok, st, log, out, _ = pilot_run("env-once", write_recipe("env-once", steps=three), screens=[base])
+    check("service environment read: not read again while the service is the same", len(reads) == 1, reads)
+    reads.clear()
+    ok, st, log, out, _ = pilot_run("env-window", write_recipe("env-window", {"source": "window"}, steps=three),
+                                    screens=[base])
+    check("a \"window\" recipe with the guard on: the service is not looked at, no shift",
+          not reads and "ui shift" not in log and st["state"] == "done", (reads, log))
+finally:
+    gamepilot.processes, gamepilot.process_environment = real_processes, real_env
+
+# run-test.ps1 -LookDir: the folder as one argument, whatever it ends in
+ps = r"""$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:ST_RUNTEST, [ref]$null, [ref]$null)
+$f = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "ConvertTo-QuotedArg" }, $true)
+Invoke-Expression $f.Extent.Text
+foreach ($d in ($env:ST_DIRS -split "\|")) {
+    $a = @("-c", "`"import sys;print(ascii(sys.argv[1:]))`"", "--look-dir", (ConvertTo-QuotedArg $d), "--last", "z")
+    Start-Process -FilePath $env:ST_PY -ArgumentList $a -NoNewWindow -Wait -RedirectStandardOutput $env:ST_OUT
+    Get-Content -LiteralPath $env:ST_OUT
+}"""
+dirs = ["D:\\x y", "D:\\x y\\", "D:\\", "D:\\x\\\\"]
+script = os.path.join(work, "quoted-arg.ps1")
+with open(script, "w", encoding="ascii") as f:
+    f.write(ps)
+r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script], capture_output=True, text=True,
+                   env=dict(os.environ, ST_RUNTEST=os.path.join(TOOLS, "run-test.ps1"), ST_DIRS="|".join(dirs),
+                            ST_PY=sys.executable, ST_OUT=os.path.join(work, "quoted-arg.txt")))
+check("run-test -LookDir: a folder ending in a backslash arrives whole, with the arguments after it",
+      r.stdout.split("\n")[:-1] == [ascii(["--look-dir", d, "--last", "z"]) for d in dirs], r.stdout + r.stderr)
+with open(os.path.join(TOOLS, "run-test.ps1"), encoding="utf-8-sig") as f:
+    check("run-test -LookDir goes through ConvertTo-QuotedArg", '"--look-dir", (ConvertTo-QuotedArg $LookDir)' in f.read())
 
 # --- look on a miss
 pressed.clear()
@@ -385,6 +474,36 @@ t0 = time.time()
 check("look: one per run (a second miss fails at once)", p.look_on_miss({"wait_for": "a"}, gamepilot.Failed("checkpoint", "x")) is False
       and time.time() - t0 < 0.5)
 p.logf.close()
+
+# a request left open by a pilot that was killed while it waited
+def left_open(name, pid, deadline):
+    out = os.path.join(work, name)
+    os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, gamepilot.LOOK_REQUEST)
+    gamepilot.write_json_atomic(path, {"id": f"3-{pid}-1", "state": "open", "allowed": ["esc"], "deadline": deadline})
+    return path
+
+
+hour = time.time() + 3600
+path = left_open("stale-dead", child.pid, hour)                 # the child process of the environment test, gone
+ok, st, log, out, _ = pilot_run("stale-dead", plain, screens=[base], ui_shift=0, look_s=5)
+req = gamepilot.read_json_quiet(path)
+check("look on: an open request of a pilot that is gone is closed at the start", ok and req["state"] == "closed"
+      and req["outcome"] == "pilot_died" and "left open" in log and "looks" not in st, (req, log))
+path = left_open("stale-late", os.getpid(), time.time() - 1)
+pilot_run("stale-late", plain, screens=[base], ui_shift=0, look_s=5)
+check("look on: an open request past its deadline is closed at the start",
+      gamepilot.read_json_quiet(path)["state"] == "closed")
+path = left_open("stale-alive", os.getpid(), hour)
+pilot_run("stale-alive", plain, screens=[base], ui_shift=0, look_s=5)
+check("look on: the request of a pilot that still waits is left alone", gamepilot.read_json_quiet(path)["state"] == "open")
+path = left_open("stale-off", child.pid, hour)
+pilot_run("stale-off", plain, screens=[base], ui_shift=0)
+check("look off: request files are not touched", gamepilot.read_json_quiet(path)["state"] == "open")
+sd = os.path.dirname(left_open("stale-cli", child.pid, time.time() - 1))
+r = [subprocess.run([sys.executable, gp, "-", "look"] + a, capture_output=True, text=True).returncode
+     for a in (["wait", sd, "--timeout", "0.6"], ["answer", sd, "esc"])]
+check("look wait / answer: a request past its deadline is not open (exit 2 / 1)", r == [2, 1], r)
 
 # look wait CLI
 wd = os.path.join(work, "look-wait")

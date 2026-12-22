@@ -901,6 +901,11 @@ def read_json_quiet(path):
         return None
 
 
+def look_open(req):
+    """An open look request that still waits: one past its deadline was left by a pilot that died waiting."""
+    return bool(req) and req.get("state") == "open" and time.time() < req.get("deadline", math.inf)
+
+
 def running_services():
     """[(pid, exe, env or None)] of the runtime services running now."""
     return [(pid, name, process_environment(pid)) for pid, name in processes() if name in SERVICE_EXES]
@@ -1112,6 +1117,7 @@ class Pilot:
         self.proc = proc
         self.ui_shift_cli = ui_shift   # --ui-shift (None: not given)
         self.ui_shift, self.ui_shift_source, self.services_key = 0, "", None
+        self.shift_said = set()        # ui shift lines logged once (a lookup that keeps failing, a shift not used)
         self.last_match = {}           # checkpoint -> (score, dx, dy) of its last evaluation
         self.look_s = float(look_s or 0.0)
         self.look_dir = look_dir or out_dir
@@ -1304,9 +1310,21 @@ class Pilot:
         m = f"{m[0]}x{m[1]}" if isinstance(m, tuple) else f"{m} (own)"
         return f" [score {s:.2f} at dx {dx:+.0f} dy {dy:+.0f}, margin {m}]"
 
+    def say_once(self, msg):
+        if msg not in self.shift_said:
+            self.shift_said.add(msg)
+            self.log(msg)
+
     def update_ui_shift(self):
         """The UI shift for the next step: --ui-shift, the recipe's "ui_shift", or the running runtime service's guard
-        (looked up again whenever the service processes change). Logged only while it is on or when it changes."""
+        (looked up again whenever the service processes change, or when their environment could not be read). Only for
+        screens read from the runtime's output: the game's own window (a "window" recipe, -NoInject) is never drawn
+        shifted. Logged only while it is on or when it changes."""
+        if self.source not in MOPIC_SOURCES:
+            shift, source = ui_shift_for(self.ui_shift_cli, self.recipe, [], self.max_width)
+            if shift:
+                self.say_once(f"ui shift: {shift} px from {source} not used, the screens are read from the game window")
+            return
         if self.ui_shift_cli is not None or self.recipe.get("ui_shift") is not None:
             shift, source = ui_shift_for(self.ui_shift_cli, self.recipe, [], self.max_width)
         else:
@@ -1316,15 +1334,15 @@ class Pilot:
                 key = tuple(sorted((pid, name) for pid, name in processes() if name in SERVICE_EXES))
                 if key == self.services_key:
                     return
-                self.services_key = key
                 services = [(pid, name, process_environment(pid)) for pid, name in key]
                 shift, source = ui_shift_for(None, self.recipe, services, self.max_width)
+                unread = [f"{name} pid {pid}" for pid, name, env in services if env is None]
+                self.services_key = None if unread else key     # not read (yet): asked again at the next step
             except Exception as e:  # noqa: BLE001
-                self.log(f"  ui shift: service lookup failed ({e!r}); no shift")
-                services, shift, source = [], 0, ""
-            unread = [f"{name} pid {pid}" for pid, name, env in services if env is None]
+                self.say_once(f"  ui shift: service lookup failed ({e!r}); no shift")
+                self.services_key, unread, shift, source = None, [], 0, ""
             if unread and not shift:
-                self.log(f"  ui shift: could not read the environment of {', '.join(unread)}; no shift")
+                self.say_once(f"  ui shift: could not read the environment of {', '.join(unread)}; no shift")
         if (shift, source) == (self.ui_shift, self.ui_shift_source):
             return
         was = self.ui_shift
@@ -1637,6 +1655,23 @@ class Pilot:
         name = step.get("seek") or step.get("play_until")
         return self.matches(name, img), name
 
+    def close_stale_look(self):
+        """At the start of a run with looks on: close a request that an earlier pilot, killed while it waited, left
+        open in this folder, so nobody answers it. One whose pilot still runs is left alone."""
+        path = os.path.join(self.look_dir, LOOK_REQUEST)
+        req = read_json_quiet(path)
+        if not req or req.get("state") != "open":
+            return
+        pid = str(req.get("id", "")).split("-")[1:2]
+        if look_open(req) and pid and pid[0].isdigit() and int(pid[0]) in [p for p, name in processes()]:
+            return
+        req["state"], req["outcome"] = "closed", "pilot_died"
+        try:
+            write_json_atomic(path, req)
+            self.log(f"  look: closed a request an earlier pilot left open (id {req.get('id')!r})")
+        except OSError as e:
+            self.log(f"  warning: could not close {path}: {e}")
+
     def look_on_miss(self, step, err):
         """True if the failed step's screen showed after one input named by the driving session; False = fail as
         before (look off, already used, not a checkpoint step, no / late / wrong answer, still not showing)."""
@@ -1724,6 +1759,8 @@ class Pilot:
             problems = self.var_problems + recipe_problems(self.recipe) + step_problems(steps, first, last)
             if problems:
                 raise Failed("recipe", "; ".join(problems))
+            if self.look_s > 0:
+                self.close_stale_look()
             if self.variables:
                 self.log(f"vars: {json.dumps(self.variables, ensure_ascii=False)}")
             end = time.time() + self.recipe.get("window_timeout", 180)
@@ -1848,7 +1885,7 @@ def look_cmd(args):
         end = time.time() + args.timeout if args.timeout > 0 else None
         while True:
             req = read_json_quiet(req_path)
-            if req and req.get("state") == "open" and (not args.after or req.get("id") != args.after):
+            if look_open(req) and (not args.after or req.get("id") != args.after):
                 print(json.dumps(req, ensure_ascii=False, indent=2))
                 sys.exit(0)
             if args.status:
@@ -1861,7 +1898,7 @@ def look_cmd(args):
                 sys.exit(2)
             time.sleep(0.5)
     req = read_json_quiet(req_path)
-    if not req or req.get("state") != "open":
+    if not look_open(req):
         print(json.dumps({"error": f"no open request in {req_path}"}))
         sys.exit(1)
     if args.input not in req.get("allowed", []):

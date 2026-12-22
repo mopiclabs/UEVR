@@ -108,7 +108,7 @@ param(
     [string]$EyeSamplerArgs = "",     # more eyesampler.py sample arguments, e.g. "--hz 90 --y 0.4"
     [string]$EyeLumaLog = "",         # optional log with lines like "eye_luma left=0.183 right=0.179"
     [string]$EyeLumaPattern = 'eye_luma\s+left=([0-9.]+)\s+right=([0-9.]+)',
-    [string]$UiShift = "",            # -Recipe: px the checkpoints (without their own "margin") are searched further sideways (gamepilot --ui-shift; 0 = never). Default: the recipe's "ui_shift", else 40 while the runtime service has Mopic XR's convergence guard on
+    [string]$UiShift = "",            # -Recipe: px the checkpoints (without their own "margin") are searched further sideways (gamepilot --ui-shift; 0 = never). Default: the recipe's "ui_shift", else 40 while the runtime service has Mopic XR's convergence guard on. Not used for screens read from the game window ("source": "window", -NoInject)
     [int]$LookOnMiss = 0,             # -Recipe: on a checkpoint miss the pilot waits up to this many s for one corrective input from the driving session (look-request.json / look-answer.json, README "Look on a miss"); 0 = off
     [string]$LookDir = ""             # -LookOnMiss: folder of look-request.json / look-answer.json (default: <run>\pilot)
 )
@@ -1200,6 +1200,9 @@ if ($NoSave -and ($SaveFile -ne "" -or $SaveAs -ne "" -or $SaveSlot -ne "")) { t
 if ($UiShift -ne "" -and $UiShift -notmatch '^\d+$') { throw "-UiShift must be a whole number of pixels (0 = never), got '$UiShift'" }
 if (($UiShift -ne "" -or $LookOnMiss -gt 0 -or $LookDir -ne "") -and $Recipe -eq "") { throw "-UiShift, -LookOnMiss and -LookDir need -Recipe" }
 if ($LookDir -ne "" -and $LookOnMiss -le 0) { throw "-LookDir needs -LookOnMiss" }
+# A folder as one quoted command-line argument: backslashes before the closing quote would escape it ("D:\x y\"
+# reaches the program as D:\x y" and takes the next arguments with it), so those are doubled
+function ConvertTo-QuotedArg([string]$Path) { return '"' + ($Path -replace '(\\+)$', '$1$1') + '"' }
 if ($NoSave -and $Recipe -ne "" -and $recipeJson.save_default) {
     Write-Host "Save: -NoSave, the recipe's save_default is not installed (the game's own progress as it is)"
 } elseif ($SaveFile -eq "" -and $Recipe -ne "" -and $recipeJson.save_default) {
@@ -1523,7 +1526,7 @@ for ($run = 1; $run -le $Runs; $run++) {
             if ($UiShift -ne "") { $pilotArgs += @("--ui-shift", [string][int]$UiShift) }
             if ($LookOnMiss -gt 0) {
                 $pilotArgs += @("--look-on-miss", "$LookOnMiss")
-                if ($LookDir -ne "") { $pilotArgs += @("--look-dir", "`"$LookDir`"") }
+                if ($LookDir -ne "") { $pilotArgs += @("--look-dir", (ConvertTo-QuotedArg $LookDir)) }
             }
             $pilotProc = Start-Process -FilePath $PilotPython -ArgumentList $pilotArgs -WindowStyle Hidden -PassThru
             Write-Host "Pilot started (pid $($pilotProc.Id)), status: $pilotStatusPath"
