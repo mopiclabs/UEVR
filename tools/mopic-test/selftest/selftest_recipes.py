@@ -61,7 +61,8 @@ for path in sorted(glob.glob(os.path.join(TOOLS, "recipes", "*.json"))):
     check(f"{name}: checkpoint images sized as their regions", not wrong, "; ".join(wrong))
     check(f"{name}: every checkpoint image there" + (" (draft: missing ones allowed)" if draft and missing else ""),
           draft or not missing, f"missing in {folder}: {', '.join(missing)}")
-    problems = gamepilot.step_problems(gamepilot.load_recipe(path).get("steps") or [])
+    recipe = gamepilot.load_recipe(path)
+    problems = gamepilot.recipe_problems(recipe) + gamepilot.step_problems(recipe.get("steps") or [])
     check(f"{name}: steps the pilot reads as written", not problems, "; ".join(problems))
 
 # --- unit: step_problems

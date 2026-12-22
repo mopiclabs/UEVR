@@ -677,24 +677,28 @@ def mean_color(img):
     return ImageStat.Stat(img.convert("RGB")).mean
 
 
-def match_score(img, ref, region, margin=8, mode="shape"):
+def match_score(img, ref, region, margin=8, mode="shape", detail=False):
     """How well img's region matches the reference crop (1 = same).
 
     shape (default): best normalized cross-correlation, allowing a shift of up to `margin` screenshot pixels, and
     the brightness at that alignment has to agree too. Flat references (no texture) use the mean abs difference.
     highlight: for a menu cursor. The highlight bar's colour decides (it pulses and shimmers, which makes the
-    correlation useless against the same item unselected); the text only has to roughly line up."""
+    correlation useless against the same item unselected); the text only has to roughly line up.
+    `margin` is one number for both axes or (x, y): a UI drawn shifted sideways by Mopic XR's convergence guard
+    (checkpoint_margin). detail=True returns (score, dx, dy): the offset of the best alignment in screenshot pixels."""
     from PIL import Image
     if mode == "highlight":
         x, y, w, h = region
         live, want = mean_color(img.crop((x, y, x + w, y + h))), mean_color(ref)
         dist = max(abs(a - b) for a, b in zip(live, want))
         color = 1.0 - max(0.0, dist - 40.0) / 40.0
-        return color if _match(img, ref, region, margin, ncc_only=True) >= 0.4 else 0.0
-    return _match(img, ref, region, margin)
+        ncc, dx, dy = _match(img, ref, region, margin, ncc_only=True, detail=True)
+        score = color if ncc >= 0.4 else 0.0
+        return (score, dx, dy) if detail else score
+    return _match(img, ref, region, margin, detail=detail)
 
 
-def _match(img, ref, region, margin, ncc_only=False):
+def _match(img, ref, region, margin, ncc_only=False, detail=False):
     import numpy as np
     from numpy.lib.stride_tricks import sliding_window_view
     from PIL import Image
@@ -702,15 +706,16 @@ def _match(img, ref, region, margin, ncc_only=False):
     k = max(1.0, w / MATCH_WIDTH)
     rw, rh = max(4, int(round(w / k))), max(4, int(round(h / k)))
     kx, ky = w / rw, h / rh                      # both images are sampled on the same grid
-    m = max(1, int(math.ceil(margin / k)))
+    margin_x, margin_y = margin if isinstance(margin, (tuple, list)) else (margin, margin)
+    m_x, m_y = max(1, int(math.ceil(margin_x / k))), max(1, int(math.ceil(margin_y / k)))  # in cells
     r = np.asarray(ref.convert("L").resize((rw, rh), Image.BILINEAR, box=(0, 0, w, h)), dtype=np.float64)
     rc = r - r.mean()
     rnorm = math.sqrt(float((rc * rc).sum()))
     flat = rnorm < 3.0 * math.sqrt(rw * rh)     # no texture: compare brightness only
     gray = img.convert("L")
-    aw, ah = rw + 2 * m, rh + 2 * m
-    mx, my = m * kx, m * ky
-    best, best_mad = -math.inf, 0.0
+    aw, ah = rw + 2 * m_x, rh + 2 * m_y
+    mx, my = m_x * kx, m_y * ky
+    best, best_mad, best_off = -math.inf, 0.0, (0.0, 0.0)
     # Shifts are tried on the downsampled grid; a second pass half a cell over (when cells are more than 2 px)
     # keeps every offset up to `margin` within a quarter cell of a tried one.
     for px in ((0.0, 0.5) if kx > 2 else (0.0,)):
@@ -735,11 +740,175 @@ def _match(img, ref, region, margin, ncc_only=False):
             i = np.unravel_index(int(np.argmax(scores)), scores.shape)
             if scores[i] > best:
                 best, best_mad = float(scores[i]), float(mads[i])
+                best_off = ((i[1] - m_x + px) * kx, (i[0] - m_y + py) * ky)
     if ncc_only:
-        return best
+        return (best, *best_off) if detail else best
     # Correlation ignores brightness, so a highlighted menu item (same text on a bright bar) would still match
     # an unselected one; the brightness difference at the best alignment has to be small as well.
-    return min(best, 1.0 - max(0.0, best_mad - 20.0) / 40.0)
+    score = min(best, 1.0 - max(0.0, best_mad - 20.0) / 40.0)
+    return (score, *best_off) if detail else score
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# UI shift: Mopic XR's convergence guard (and its UI follow) draws the picture / the UI quads shifted sideways in
+# each eye, so a checkpoint recorded without it can sit further left or right than the default margin allows
+# (12-18: Hogwarts' quit dialog 12 px left in the SBS left eye, score 0.55 at margin 8, 0.98 at 48). While the
+# running service has the guard on, every checkpoint without its own "margin" is searched UI_SHIFT_PX further
+# sideways (never vertically; the threshold stays).
+
+DEFAULT_MARGIN = 8
+UI_SHIFT_PX = 40          # at max_width 1280: 3 x the 12 px measured 12-18; 8 + 40 = the hand-fixed recipe's 48
+SERVICE_EXES = ("monado-service.exe", "mopic-openxr-service.exe")
+
+
+def checkpoint_margin(cp, ui_shift=0):
+    """A checkpoint's search margin: its own "margin" when it has one (a per-recipe value always wins), else the
+    default, widened sideways by ui_shift (then (x, y)). Never a highlight checkpoint: its colour test with the
+    loose shape gate (0.4) matched other menus' items 30-50 px away in the 12-21 sweep of stored screenshots."""
+    if "margin" in cp:
+        return cp["margin"]
+    if not ui_shift or cp.get("mode", "shape") == "highlight":
+        return DEFAULT_MARGIN
+    return (DEFAULT_MARGIN + ui_shift, DEFAULT_MARGIN)
+
+
+def guard_state(env):
+    """(guard on?, description) from a runtime service's environment. monado's autoconv: MOPIC_AUTOCONV_GUARD unset,
+    empty or "off" = off, "on" or a preset name = on; a guard control file (MOPIC_AUTOCONV_GUARD_FILE) can switch
+    presets and place UI quads at run time, so it counts as on too. MOPIC_AUTOCONV_UI_FOLLOW (default on with the
+    guard) only moves the UI quads further; it is reported, the shift is the same."""
+    guard = env.get("MOPIC_AUTOCONV_GUARD")
+    gfile = env.get("MOPIC_AUTOCONV_GUARD_FILE")
+    on_env = guard is not None and guard.strip() not in ("", "off")
+    on = on_env or bool(gfile and gfile.strip())
+    parts = [f"MOPIC_AUTOCONV_GUARD={guard if guard is not None else '(unset)'}"]
+    if gfile:
+        parts.append("MOPIC_AUTOCONV_GUARD_FILE set")
+    if on:
+        follow = env.get("MOPIC_AUTOCONV_UI_FOLLOW")
+        parts.append(f"MOPIC_AUTOCONV_UI_FOLLOW={follow if follow is not None else '(unset: on)'}")
+    return on, ", ".join(parts)
+
+
+def ui_shift_for(cli_value, recipe, services_env, max_width=1280):
+    """(shift px in recipe pixels, source text). First that applies: --ui-shift, the recipe's "ui_shift", the
+    running service's guard (services_env: [(pid, exe, env or None)])."""
+    if cli_value is not None:
+        return int(cli_value), "--ui-shift"
+    if recipe.get("ui_shift") is not None:
+        return int(recipe["ui_shift"]), "recipe ui_shift"
+    for pid, exe, env in services_env:
+        if env is None:
+            continue
+        on, desc = guard_state(env)
+        if on:
+            return int(round(UI_SHIFT_PX * max_width / 1280.0)), f"{exe} pid {pid}: {desc}"
+    return 0, ""
+
+
+class _PBI(ctypes.Structure):
+    _fields_ = [("ExitStatus", ctypes.c_void_p), ("PebBaseAddress", ctypes.c_void_p),
+                ("AffinityMask", ctypes.c_void_p), ("BasePriority", ctypes.c_void_p),
+                ("UniqueProcessId", ctypes.c_void_p), ("InheritedFromUniqueProcessId", ctypes.c_void_p)]
+
+
+def process_environment(pid):
+    """Another 64-bit process's environment block as a dict (its PEB's process parameters), None when it can't be
+    read for any reason (no access, 32-bit, gone, an unexpected layout): never raises. The least access that does it
+    (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, read-only), only for a process of the same user, no
+    debug privilege. Only the fallback source of the UI shift (ui_shift_for)."""
+    try:
+        return _process_environment(pid)
+    except Exception:  # noqa: BLE001 - fail soft: no environment = no automatic shift
+        return None
+
+
+def _process_environment(pid):
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    ntdll = ctypes.WinDLL("ntdll")
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x0010, False, pid)  # | PROCESS_VM_READ
+    if not h:
+        return None
+    try:
+        wow = wt.BOOL()
+        if kernel32.IsWow64Process(wt.HANDLE(h), ctypes.byref(wow)) and wow.value:
+            return None
+
+        def read(addr, size):
+            buf = ctypes.create_string_buffer(size)
+            got = ctypes.c_size_t()
+            if not kernel32.ReadProcessMemory(wt.HANDLE(h), ctypes.c_void_p(addr), buf, size, ctypes.byref(got)):
+                return None
+            return buf.raw[:got.value]
+
+        pbi = _PBI()
+        if ntdll.NtQueryInformationProcess(wt.HANDLE(h), 0, ctypes.byref(pbi), ctypes.sizeof(pbi), None) != 0:
+            return None
+        raw = read(pbi.PebBaseAddress + 0x20, 8)                 # PEB.ProcessParameters
+        if not raw:
+            return None
+        params = int.from_bytes(raw, "little")
+        raw = read(params + 0x80, 8)                               # RTL_USER_PROCESS_PARAMETERS.Environment
+        size_raw = read(params + 0x3F0, 8)                         # .EnvironmentSize (Windows 10+)
+        if not raw or not size_raw:
+            return None
+        env_addr, size = int.from_bytes(raw, "little"), int.from_bytes(size_raw, "little")
+        if not env_addr or not 0 < size <= (1 << 20):
+            return None
+        block = read(env_addr, size)
+        if not block:
+            return None
+        env = {}
+        for entry in block.decode("utf-16-le", errors="replace").split("\0"):
+            if not entry or entry.startswith("="):                 # "=C:=C:\\..." drive entries
+                continue
+            k, sep, v = entry.partition("=")
+            if sep:
+                env[k.upper()] = v
+        return env
+    finally:
+        kernel32.CloseHandle(h)
+
+
+# --- look on a miss (run --look-on-miss): files shared with the session that drives the run
+CHECKPOINT_STEP_KEYS = ("wait_for", "wait_gone", "seek", "play_until")
+LOOK_BASE_KEYS = ("esc", "up", "down", "left", "right")
+LOOK_REQUEST, LOOK_ANSWER = "look-request.json", "look-answer.json"
+LOOK_SETTLE_S = 2.0
+
+
+def write_json_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:   # a reader has it open
+            time.sleep(0.05)
+    os.replace(tmp, path)
+
+
+def read_json_quiet(path):
+    """The JSON object in path, or None (missing, half written, not an object)."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def look_open(req):
+    """An open look request that still waits: one past its deadline was left by a pilot that died waiting."""
+    return bool(req) and req.get("state") == "open" and time.time() < req.get("deadline", math.inf)
+
+
+def running_services():
+    """[(pid, exe, env or None)] of the runtime services running now."""
+    return [(pid, name, process_environment(pid)) for pid, name in processes() if name in SERVICE_EXES]
 
 
 def load_recipe(path):
@@ -822,6 +991,20 @@ def substitute_vars(value, resolved, declared, unfilled, field=None):
     return VAR_RE.sub(repl, value)
 
 
+def recipe_problems(recipe):
+    """Recipe-level values the pilot would misread: "ui_shift" (whole px >= 0) and "look_inputs" (key names)."""
+    problems = []
+    shift = recipe.get("ui_shift")
+    if shift is not None and (isinstance(shift, bool) or not isinstance(shift, int) or shift < 0):
+        problems.append(f"ui_shift must be a whole number of pixels >= 0, got {shift!r}")
+    inputs = recipe.get("look_inputs")
+    if inputs is not None and (not isinstance(inputs, list) or
+                               not all(isinstance(k, str) and k.strip() and k.strip() not in ("click", "move")
+                                       for k in inputs)):
+        problems.append(f"look_inputs must be a list of key names (no click / move), got {inputs!r}")
+    return problems
+
+
 def step_problems(steps, first=1, last=None):
     """Steps the pilot would misread, found before they run: a wait_for pokes the game one way only (press, click
     or move; with two it would use one and ignore the other)."""
@@ -878,14 +1061,16 @@ def checkpoint_dir(recipe_path, recipe=None):
     return os.path.splitext(recipe_path)[0]
 
 
-def checkpoint_score(recipe_path, recipe, name, img):
+def checkpoint_score(recipe_path, recipe, name, img, ui_shift=0, detail=False):
+    """The checkpoint's score on img; detail=True: (score, dx, dy). ui_shift widens the search sideways for a
+    checkpoint without its own "margin" (checkpoint_margin)."""
     from PIL import Image
     cp = recipe["checkpoints"][name]
     ref = Image.open(os.path.join(checkpoint_dir(recipe_path, recipe), cp["image"]))
     if list(ref.size) != list(cp["region"][2:]):
         raise ValueError(f"checkpoint {name}: image is {ref.size[0]}x{ref.size[1]} but the region is "
                          f"{cp['region'][2]}x{cp['region'][3]} (re-save it)")
-    return match_score(img, ref, cp["region"], cp.get("margin", 8), cp.get("mode", "shape"))
+    return match_score(img, ref, cp["region"], checkpoint_margin(cp, ui_shift), cp.get("mode", "shape"), detail)
 
 # ---------------------------------------------------------------------------------------------------------------
 # recipes: a recorded way through a game's menus into gameplay and back out, replayed with checkpoints.
@@ -927,8 +1112,17 @@ class Failed(Exception):
 
 
 class Pilot:
-    def __init__(self, proc, recipe_path, out_dir, status_path, source=None, variables=None):
+    def __init__(self, proc, recipe_path, out_dir, status_path, source=None, variables=None, ui_shift=None,
+                 look_s=0.0, look_dir=None):
         self.proc = proc
+        self.ui_shift_cli = ui_shift   # --ui-shift (None: not given)
+        self.ui_shift, self.ui_shift_source, self.services_key = 0, "", None
+        self.shift_said = set()        # ui shift lines logged once (a lookup that keeps failing, a shift not used)
+        self.last_match = {}           # checkpoint -> (score, dx, dy) of its last evaluation
+        self.look_s = float(look_s or 0.0)
+        self.look_dir = look_dir or out_dir
+        self.looked = False            # the one look of the run was used
+        self.last_failed_shot = None
         self.recipe_path = os.path.abspath(recipe_path)
         self.recipe = load_recipe(recipe_path)
         self.recipe["steps"], self.variables, self.var_problems, self.unfilled_vars = \
@@ -1070,6 +1264,8 @@ class Pilot:
         safe = "".join("+" if c == "|" else ("_" if c in '<>:"/\\?*' else c) for c in name)
         path = os.path.join(self.out_dir, f"{self.status['step']:02d}-{safe}.png")
         img.save(path)
+        if name.startswith("FAILED"):
+            self.last_failed_shot = path
         return path
 
     def sleep(self, seconds):
@@ -1093,15 +1289,78 @@ class Pilot:
         self.log("  warning: could not bring the game window to the foreground, skipping this input")
         return None
 
+    def score(self, name, img):
+        """The checkpoint's score on img (its offset kept in last_match for the log while a UI shift is on)."""
+        if not self.ui_shift:
+            return checkpoint_score(self.recipe_path, self.recipe, name, img)
+        s, dx, dy = checkpoint_score(self.recipe_path, self.recipe, name, img, self.ui_shift, detail=True)
+        self.last_match[name] = (s, dx, dy)
+        return s
+
     def matches(self, name, img):
         cp = self.recipe["checkpoints"][name]
-        return checkpoint_score(self.recipe_path, self.recipe, name, img) >= cp.get("threshold", 0.8)
+        return self.score(name, img) >= cp.get("threshold", 0.8)
+
+    def match_note(self, name):
+        """", or (UI shift on) the score, the found offset and the margin of the checkpoint's last evaluation."""
+        if not self.ui_shift or name not in self.last_match:
+            return ""
+        s, dx, dy = self.last_match[name]
+        m = checkpoint_margin(self.recipe["checkpoints"][name], self.ui_shift)
+        m = f"{m[0]}x{m[1]}" if isinstance(m, tuple) else f"{m} (own)"
+        return f" [score {s:.2f} at dx {dx:+.0f} dy {dy:+.0f}, margin {m}]"
+
+    def say_once(self, msg):
+        if msg not in self.shift_said:
+            self.shift_said.add(msg)
+            self.log(msg)
+
+    def update_ui_shift(self):
+        """The UI shift for the next step: --ui-shift, the recipe's "ui_shift", or the running runtime service's guard
+        (looked up again whenever the service processes change, or when their environment could not be read). Only for
+        screens read from the runtime's output: the game's own window (a "window" recipe, -NoInject) is never drawn
+        shifted. Logged only while it is on or when it changes."""
+        if self.source not in MOPIC_SOURCES:
+            shift, source = ui_shift_for(self.ui_shift_cli, self.recipe, [], self.max_width)
+            if shift:
+                self.say_once(f"ui shift: {shift} px from {source} not used, the screens are read from the game window")
+            return
+        if self.ui_shift_cli is not None or self.recipe.get("ui_shift") is not None:
+            shift, source = ui_shift_for(self.ui_shift_cli, self.recipe, [], self.max_width)
+        else:
+            # the fallback: the running service's own environment (runners can pass --ui-shift / -UiShift instead,
+            # which needs no look at another process). Any error here = no shift, never a failed run.
+            try:
+                key = tuple(sorted((pid, name) for pid, name in processes() if name in SERVICE_EXES))
+                if key == self.services_key:
+                    return
+                services = [(pid, name, process_environment(pid)) for pid, name in key]
+                shift, source = ui_shift_for(None, self.recipe, services, self.max_width)
+                unread = [f"{name} pid {pid}" for pid, name, env in services if env is None]
+                self.services_key = None if unread else key     # not read (yet): asked again at the next step
+            except Exception as e:  # noqa: BLE001
+                self.say_once(f"  ui shift: service lookup failed ({e!r}); no shift")
+                self.services_key, unread, shift, source = None, [], 0, ""
+            if unread and not shift:
+                self.say_once(f"  ui shift: could not read the environment of {', '.join(unread)}; no shift")
+        if (shift, source) == (self.ui_shift, self.ui_shift_source):
+            return
+        was = self.ui_shift
+        self.ui_shift, self.ui_shift_source = shift, source
+        if shift:
+            self.log(f"ui shift: checkpoints without their own margin searched {DEFAULT_MARGIN + shift} px sideways "
+                     f"({DEFAULT_MARGIN} up/down), from {source}")
+            self.write_status(ui_shift={"px": shift, "margin_x": DEFAULT_MARGIN + shift, "margin_y": DEFAULT_MARGIN,
+                                        "source": source})
+        elif was:
+            self.log(f"ui shift: off ({source or 'no service with the guard on'})")
+            self.write_status(ui_shift={"px": 0, "source": source})
 
     def reached(self, name, img, note=""):
         self.status["reached"].append(name)
         self.write_status()
         self.save_shot(name, img)
-        self.log(f"  reached {name}{note}")
+        self.log(f"  reached {name}{note}{self.match_note(name)}")
 
     def seek(self, name, key, max_presses, gap):
         """Press `key` until the checkpoint shows (menu cursors don't always start at the same item). Cursor
@@ -1119,7 +1378,7 @@ class Pilot:
             if i < max_presses and self.input_ready(strict=False):
                 press(key)
         self.save_shot(f"FAILED-{name}", img)
-        raise Failed("checkpoint", f"{name} not reached after {max_presses} x {key}")
+        raise Failed("checkpoint", f"{name} not reached after {max_presses} x {key}{self.match_note(name)}")
 
     def play_until(self, name, timeout, keys, every, hold, while_cp, idle_key, idle_every):
         """Random gameplay keys until the checkpoint shows. With `while`, keys are only pressed while that
@@ -1133,7 +1392,7 @@ class Pilot:
                 return
             if time.time() >= end:
                 self.save_shot(f"FAILED-{name}", img)
-                raise Failed("checkpoint", f"{name} not reached within {timeout} s of gameplay")
+                raise Failed("checkpoint", f"{name} not reached within {timeout} s of gameplay{self.match_note(name)}")
             if keys and (not while_cp or self.matches(while_cp, img)):
                 if self.input_ready(strict=False):
                     press(self.rng.choice(keys), hold)
@@ -1191,19 +1450,22 @@ class Pilot:
         names = [names] if isinstance(names, str) else list(names)
         label = "|".join(names)
         end, last_press, best = time.time() + timeout, time.time(), -2.0
+        best_note = ""
         jiggle = 2
         while True:
             img, _ = self.grab()
             for name in names:
                 cp = self.recipe["checkpoints"][name]
-                score = checkpoint_score(self.recipe_path, self.recipe, name, img)
+                score = self.score(name, img)
+                if score > best:
+                    best_note = self.match_note(name) and f" {name}{self.match_note(name)}"
                 best = max(best, score)
                 if score >= cp.get("threshold", 0.8):
                     self.reached(name, img, f" (score {score:.2f})")
                     return name
             if time.time() >= end:
                 self.save_shot(f"FAILED-{label}", img)
-                raise Failed("checkpoint", f"{label} not reached within {timeout} s (best score {best:.2f})")
+                raise Failed("checkpoint", f"{label} not reached within {timeout} s (best score {best:.2f}){best_note}")
             if (press_key or click or move) and time.time() - last_press >= every:
                 if click:
                     self.click(click[0], click[1], strict=False)
@@ -1360,6 +1622,131 @@ class Pilot:
                 raise Failed("checkpoint", f"'{title}' box {'did not go away' if pressed else 'never showed'} within {timeout} s")
             self.sleep(0.5)
 
+    # --- look on a miss (--look-on-miss): one screenshot, one corrective input from whoever drives the run, one
+    # re-check. Only ever reached from a checkpoint failure, so a run without a miss is untouched.
+
+    def look_allowed(self, step):
+        """The inputs an answer may name: nothing, Esc, the arrows, the failing step's own input (its press key,
+        "click" / "move" at its own point) and the recipe's "look_inputs" keys. Never Enter, Space or a free click
+        unless the recipe lists the key itself: those can confirm a purchase or accept terms."""
+        allowed = ["none"] + list(LOOK_BASE_KEYS)
+        for k in ("press", "idle_press"):
+            if isinstance(step.get(k), str) and step[k].strip():
+                allowed.append(step[k].strip())
+        if "seek" in step and "press" not in step:
+            allowed.append("down")                 # seek's default key
+        for k in ("click", "move"):
+            if isinstance(step.get(k), (list, tuple)) and len(step[k]) == 2:
+                allowed.append(k)
+        allowed += [str(k).strip() for k in self.recipe.get("look_inputs", []) if str(k).strip()]
+        return list(dict.fromkeys(allowed))
+
+    def look_recheck(self, step, img):
+        """One re-check of the failed step's screen: (passed, name)."""
+        if "wait_for" in step:
+            names = [step["wait_for"]] if isinstance(step["wait_for"], str) else list(step["wait_for"])
+            for n in names:
+                if self.matches(n, img):
+                    return True, n
+            return False, None
+        if "wait_gone" in step:
+            names = [step["wait_gone"]] if isinstance(step["wait_gone"], str) else list(step["wait_gone"])
+            return not any(self.matches(n, img) for n in names), None
+        name = step.get("seek") or step.get("play_until")
+        return self.matches(name, img), name
+
+    def close_stale_look(self):
+        """At the start of a run with looks on: close a request that an earlier pilot, killed while it waited, left
+        open in this folder, so nobody answers it. One whose pilot still runs is left alone."""
+        path = os.path.join(self.look_dir, LOOK_REQUEST)
+        req = read_json_quiet(path)
+        if not req or req.get("state") != "open":
+            return
+        pid = str(req.get("id", "")).split("-")[1:2]
+        if look_open(req) and pid and pid[0].isdigit() and int(pid[0]) in [p for p, name in processes()]:
+            return
+        req["state"], req["outcome"] = "closed", "pilot_died"
+        try:
+            write_json_atomic(path, req)
+            self.log(f"  look: closed a request an earlier pilot left open (id {req.get('id')!r})")
+        except OSError as e:
+            self.log(f"  warning: could not close {path}: {e}")
+
+    def look_on_miss(self, step, err):
+        """True if the failed step's screen showed after one input named by the driving session; False = fail as
+        before (look off, already used, not a checkpoint step, no / late / wrong answer, still not showing)."""
+        if self.look_s <= 0 or self.looked or err.kind != "checkpoint" or \
+                not any(k in step for k in CHECKPOINT_STEP_KEYS):
+            return False
+        self.looked = True
+        os.makedirs(self.look_dir, exist_ok=True)
+        req_path = os.path.join(self.look_dir, LOOK_REQUEST)
+        ans_path = os.path.join(self.look_dir, LOOK_ANSWER)
+        rid = f"{self.status['step']}-{os.getpid()}-{time.time_ns()}"
+        allowed = self.look_allowed(step)
+        request = {"id": rid, "state": "open", "step": self.status["step"], "desc": self.status["desc"],
+                   "error": str(err), "shot": self.last_failed_shot, "allowed": allowed,
+                   "points": {k: step[k] for k in ("click", "move") if k in allowed},
+                   "answer": ans_path, "deadline": time.time() + self.look_s, "seconds": self.look_s,
+                   "recipe": self.recipe_path, "max_width": self.max_width}
+        record = {"step": self.status["step"], "id": rid, "shot": self.last_failed_shot, "input": None,
+                  "outcome": "no_answer", "waited_s": None}
+        self.status.setdefault("looks", []).append(record)
+        write_json_atomic(req_path, request)
+        self.write_status(look=request)
+        self.log(f"  look: waiting up to {self.look_s:.0f} s for {ans_path} (allowed: {' '.join(allowed)})")
+        start, answer, said_wrong = time.time(), None, False
+        try:
+            while time.time() < request["deadline"]:
+                got = read_json_quiet(ans_path)
+                if got is not None:
+                    if got.get("id") == rid:
+                        answer = got
+                        break
+                    if not said_wrong:
+                        self.log(f"  look: ignoring {ans_path} (id {got.get('id')!r} is not {rid!r})")
+                        said_wrong = True
+                self.sleep(0.5)
+            record["waited_s"] = round(time.time() - start, 1)
+            if answer is None:
+                self.log(f"  look: no answer within {self.look_s:.0f} s")
+                return False
+            inp = str(answer.get("input", "")).strip()
+            record["input"] = inp
+            if inp not in allowed:
+                record["outcome"] = "refused"
+                self.log(f"  look: answer {inp!r} is not one of the allowed inputs; failing as before")
+                return False
+            self.log(f"  look: answer {inp!r} after {record['waited_s']:.1f} s"
+                     + (f" ({answer['why']})" if isinstance(answer.get("why"), str) else ""))
+            if inp == "click":
+                self.click(step["click"][0], step["click"][1], strict=False)
+            elif inp == "move":
+                self.move(step["move"][0], step["move"][1])
+            elif inp != "none" and self.input_ready(strict=False):
+                press(inp)
+            self.sleep(LOOK_SETTLE_S)
+            img, _ = self.grab()
+            ok, name = self.look_recheck(step, img)
+            record["outcome"] = "recovered" if ok else "still_missing"
+            if ok and name:
+                self.reached(name, img, " after the look")
+            elif ok:
+                self.log("  look: the screen is gone now")
+            else:
+                self.save_shot("FAILED-after-look", img)
+                self.log("  look: still not showing after the input")
+            return ok
+        finally:
+            request["state"] = "closed"
+            request["outcome"] = record["outcome"]
+            try:
+                write_json_atomic(req_path, request)
+            except OSError as e:
+                self.log(f"  warning: could not close {req_path}: {e}")
+            self.status.pop("look", None)
+            self.write_status()
+
     def run(self, first=1, last=None):
         steps = self.recipe["steps"]
         last = len(steps) if last is None else min(last, len(steps))
@@ -1369,9 +1756,11 @@ class Pilot:
             if unfilled:
                 names = ", ".join("${" + n + "}" for n in sorted(unfilled))
                 self.var_problems.append(f"the steps use {names}, which have no default and no --var")
-            problems = self.var_problems + step_problems(steps, first, last)
+            problems = self.var_problems + recipe_problems(self.recipe) + step_problems(steps, first, last)
             if problems:
                 raise Failed("recipe", "; ".join(problems))
+            if self.look_s > 0:
+                self.close_stale_look()
             if self.variables:
                 self.log(f"vars: {json.dumps(self.variables, ensure_ascii=False)}")
             end = time.time() + self.recipe.get("window_timeout", 180)
@@ -1388,8 +1777,14 @@ class Pilot:
                 # the random gameplay keys of each step start from the same seed in every run (one seed for the
                 # whole recipe would drift: play_until draws as many keys as the game's timing allows)
                 self.rng = random.Random(f"{os.path.basename(self.recipe_path)}:{i}")
+                if any(k in step for k in CHECKPOINT_STEP_KEYS + ("if",)):
+                    self.update_ui_shift()
                 try:
-                    self.do(step)
+                    try:
+                        self.do(step)
+                    except Failed as e:
+                        if not self.look_on_miss(step, e):
+                            raise
                 except GameExiting:
                     # the rest of the quit path needs no input any more: wait for the process like expect_exit
                     exits = [s for s in steps if "expect_exit" in s]
@@ -1478,7 +1873,42 @@ def checkpoint_cmd(args):
                 sys.exit(2)
             img, _ = recipe_grab(hwnd, recipe, args.source)
         names = list(recipe["checkpoints"]) if args.name == "all" else [args.name]
-        print(json.dumps({n: round(checkpoint_score(path, recipe, n, img), 3) for n in names}))
+        print(json.dumps({n: round(checkpoint_score(path, recipe, n, img, args.ui_shift), 3) for n in names}))
+
+
+def look_cmd(args):
+    """The driving session's side of --look-on-miss. wait: block until the pilot asks (prints the request, exit 0),
+    the pilot ends (--status no longer "running", exit 1) or --timeout (exit 2): run it in the background, it only
+    wakes the session on a miss. answer: write the answer for the open request (exit 1 if the input isn't allowed)."""
+    req_path = os.path.join(args.dir, LOOK_REQUEST)
+    if args.action == "wait":
+        end = time.time() + args.timeout if args.timeout > 0 else None
+        while True:
+            req = read_json_quiet(req_path)
+            if look_open(req) and (not args.after or req.get("id") != args.after):
+                print(json.dumps(req, ensure_ascii=False, indent=2))
+                sys.exit(0)
+            if args.status:
+                st = read_json_quiet(args.status)
+                if st and st.get("state") not in (None, "running"):
+                    print(json.dumps({"pilot": st.get("state"), "error": st.get("error")}, ensure_ascii=False))
+                    sys.exit(1)
+            if end and time.time() >= end:
+                print(json.dumps({"timeout": args.timeout}))
+                sys.exit(2)
+            time.sleep(0.5)
+    req = read_json_quiet(req_path)
+    if not look_open(req):
+        print(json.dumps({"error": f"no open request in {req_path}"}))
+        sys.exit(1)
+    if args.input not in req.get("allowed", []):
+        print(json.dumps({"error": f"{args.input!r} is not allowed", "allowed": req.get("allowed", [])}))
+        sys.exit(1)
+    answer = {"id": req["id"], "input": args.input}
+    if args.why:
+        answer["why"] = args.why
+    write_json_atomic(req.get("answer") or os.path.join(args.dir, LOOK_ANSWER), answer)
+    print(json.dumps(answer, ensure_ascii=False))
 
 
 def matrix_cmd(args):
@@ -1493,7 +1923,7 @@ def matrix_cmd(args):
         img = Image.open(shot_path).convert("RGB")
         hits, near = [], []
         for name, cp in recipe["checkpoints"].items():
-            score = checkpoint_score(path, recipe, name, img)
+            score = checkpoint_score(path, recipe, name, img, args.ui_shift)
             if score >= cp.get("threshold", 0.8):
                 hits.append(f"{name}={score:.2f}")
             elif score >= cp.get("threshold", 0.8) - 0.15:
@@ -1527,8 +1957,21 @@ def main():
                    help="override the recipe's capture source (window: the game without UEVR; mopic-sbs: a mopic recipe while monado-service runs with MOPIC_MODE=sbs)")
     s.add_argument("--var", action="append", default=[], metavar="NAME=VALUE", help="value for ${NAME} in the recipe's steps (repeatable)")
     s.add_argument("--dry-run", action="store_true", help="print the steps after --var substitution and exit (no game needed)")
+    s.add_argument("--ui-shift", type=int, default=None, metavar="PX",
+                   help="search checkpoints without their own margin PX further sideways (0 = never; default: the recipe's ui_shift, else 40 while the runtime service has Mopic XR's convergence guard on)")
+    s.add_argument("--look-on-miss", type=float, default=0.0, metavar="S",
+                   help="on a checkpoint miss wait up to S s for look-answer.json naming one input, then re-check once (default 0: off)")
+    s.add_argument("--look-dir", default="", help="folder of look-request.json / look-answer.json (default: --out)")
     s = sub.add_parser("matrix", help="score all checkpoints against screenshots (each screen should match one)")
     s.add_argument("recipe"); s.add_argument("shots", nargs="+", help="screenshot files or globs")
+    s.add_argument("--ui-shift", type=int, default=0, metavar="PX", help="as run --ui-shift (default 0)")
+    s = sub.add_parser("look", help="the driving session's side of run --look-on-miss")
+    s.add_argument("action", choices=["wait", "answer"]); s.add_argument("dir", help="the pilot's --look-dir (its --out by default)")
+    s.add_argument("input", nargs="?", default="", help="answer: one of the request's allowed inputs")
+    s.add_argument("--timeout", type=float, default=0.0, help="wait: give up after S s (0: never)")
+    s.add_argument("--status", default="", help="wait: the pilot's status file; stop when the pilot is no longer running")
+    s.add_argument("--after", default="", help="wait: ignore the open request with this id (already answered)")
+    s.add_argument("--why", default="", help="answer: a short reason, logged by the pilot")
     s = sub.add_parser("checkpoint", help="save a checkpoint from a screenshot region / test one against the screen")
     s.add_argument("action", choices=["save", "test"]); s.add_argument("recipe"); s.add_argument("name")
     s.add_argument("region", nargs="*", type=int, help="save: x y w h in screenshot pixels")
@@ -1537,10 +1980,14 @@ def main():
     s.add_argument("--mode", choices=["shape", "highlight"], default="shape", help="highlight: a menu cursor, decided by the bar's colour")
     s.add_argument("--source", choices=["window", "mopic", "mopic-sbs"], default=None,
                    help="test: capture source (window: the game without UEVR; mopic-sbs: monado-service in MOPIC_MODE=sbs); save: the source of a new recipe")
+    s.add_argument("--ui-shift", type=int, default=0, metavar="PX", help="test: as run --ui-shift (default 0)")
     args = ap.parse_args()
 
     if args.cmd == "matrix":
         matrix_cmd(args)
+        return
+    if args.cmd == "look":
+        look_cmd(args)
         return
     if args.cmd == "dump":
         result = write_dump(args.process, args.out)
@@ -1569,7 +2016,8 @@ def main():
             a, _, b = args.steps.partition("-")
             first = int(a) if a else 1
             last = int(b) if b else (None if _ else first)
-        pilot = Pilot(args.process, args.recipe, args.out, args.status, args.source, variables)
+        pilot = Pilot(args.process, args.recipe, args.out, args.status, args.source, variables, args.ui_shift,
+                      args.look_on_miss, args.look_dir or None)
         try:
             ok = pilot.run(first, last)
         except BaseException:  # noqa: BLE001 - the harness runs us hidden, keep the reason in pilot.log

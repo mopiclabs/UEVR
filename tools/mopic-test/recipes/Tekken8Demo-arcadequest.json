@@ -25,7 +25,7 @@
     "aq_selected": {"image": "aq_selected.png", "region": [87, 170, 238, 31], "threshold": 0.8, "mode": "highlight"},
     "aq_tutorial_menu": {"image": "aq_tutorial_menu.png", "region": [429, 271, 422, 178], "threshold": 0.8},
     "aq_skip_all_selected": {"image": "aq_skip_all_selected.png", "region": [429, 388, 422, 29], "threshold": 0.8, "mode": "highlight"},
-    "aq_skip_confirm": {"image": "aq_skip_confirm.png", "region": [451, 311, 378, 29], "threshold": 0.8},
+    "aq_skip_confirm": {"image": "aq_skip_confirm.png", "region": [451, 311, 378, 29], "threshold": 0.8, "margin": 8},
     "story_menu_main_selected": {"image": "story_menu_main_selected.png", "region": [429, 418, 422, 29], "threshold": 0.8, "mode": "highlight"},
     "story_leave_confirm": {"image": "story_leave_confirm.png", "region": [451, 311, 378, 29], "threshold": 0.8},
     "story_leave_yes": {"image": "story_leave_yes.png", "region": [364, 366, 551, 29], "threshold": 0.8, "mode": "highlight"},

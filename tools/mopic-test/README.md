@@ -99,7 +99,9 @@ game; it compares runs without `-SaveFile` against the committed run-test.ps1, n
 game settings file, round-trips `-GameIni` on temp files (and on a copy of Hogwarts' GameUserSettings.ini when there
 is one), checks perfreport.py on synthetic runs with `selftest\selftest_perf.py`, the eye sampler on synthetic
 side-by-side frames with `selftest\selftest_eyes.py`, and every recipe with `selftest\selftest_recipes.py`: each
-checkpoint image there and the size of its region, where a `"draft": true` recipe may still miss images).
+checkpoint image there and the size of its region, where a `"draft": true` recipe may still miss images;
+`selftest\selftest_robust.py`: the UI shift on synthetic shifted screens, scores without it identical to the
+matcher before it, and the look on a miss with a stubbed pilot and fake answer files).
 `-NoWindows` skips the sections whose stand-in has a window (invisible, but a window) or that start whoami.exe in a
 console, for a PC someone is using; the `-GameIni` end-to-end runs (a crash, a killed harness) use the stand-in
 without a window and still run. Work folders go to `runs\selftest\work-<time>\`.
@@ -260,9 +262,10 @@ come from one submitted frame, so they normally change in the same refresh. `ana
 .venv\Scripts\python gamepilot.py <process> click <x> <y>                  # in the last screenshot's pixels
 .venv\Scripts\python gamepilot.py <process> move <x> <y> / type "text" / focus
 .venv\Scripts\python gamepilot.py -         checkpoint save <recipe.json> <name> <x> <y> <w> <h> [--from PNG] [--mode highlight] [--threshold 0.8] [--source mopic]
-.venv\Scripts\python gamepilot.py <process> checkpoint test <recipe.json> <name|all> [--from PNG] [--source window]
-.venv\Scripts\python gamepilot.py -         matrix <recipe.json> <screenshots/globs...>
-.venv\Scripts\python gamepilot.py <process> run <recipe.json> [--steps 9-12] [--source window] [--out DIR] [--status FILE] [--var k=v ...] [--dry-run]
+.venv\Scripts\python gamepilot.py <process> checkpoint test <recipe.json> <name|all> [--from PNG] [--source window] [--ui-shift PX]
+.venv\Scripts\python gamepilot.py -         matrix <recipe.json> <screenshots/globs...> [--ui-shift PX]
+.venv\Scripts\python gamepilot.py <process> run <recipe.json> [--steps 9-12] [--source window] [--out DIR] [--status FILE] [--var k=v ...] [--dry-run] [--ui-shift PX] [--look-on-miss S [--look-dir DIR]]
+.venv\Scripts\python gamepilot.py -         look wait <dir> [--status FILE] [--timeout S] / look answer <dir> <input> [--why TEXT]
 .venv\Scripts\python gamepilot.py <process> dump <out.dmp>
 ```
 
@@ -362,6 +365,70 @@ default 8):
 - `"mode": "highlight"` for a menu cursor: the highlight bar's colour decides, the text only has to roughly line
   up. Highlights pulse and shimmer, so shape alone can't tell a selected item from the same item unselected. The
   colour test can match other screens, so only use these right after a `wait_for` of their screen.
+
+### UI shift
+
+Mopic XR's convergence guard (and its UI follow) draws the picture and the UI quads shifted sideways in each eye: on
+12-18 Hogwarts' quit dialog sat 12 px left in the SBS left eye and scored 0.55 at margin 8 (0.98 at 48). So while
+the runtime service has the guard on, every checkpoint without its own `"margin"` is searched 40 px further
+sideways (48 left/right, still 8 up/down; scaled with `max_width`, 40 at 1280). The threshold is unchanged.
+
+- Where the pilot learns it: before each step that checks a screen it looks for `monado-service.exe` /
+  `mopic-openxr-service.exe` and reads that process's own environment (whoever started it: runexp's `svc_env`, a
+  hand start, the Hub). `MOPIC_AUTOCONV_GUARD` set and not `off` (`on`, a preset name), or a
+  `MOPIC_AUTOCONV_GUARD_FILE`, counts as on; `MOPIC_AUTOCONV_UI_FOLLOW` is logged. A service started after the
+  pilot is picked up at the next such step. An environment it can't read counts as off (pilot.log says so) and is tried again at the next such step; any
+  error there means no shift, never a failed run. The read opens the service with the least access that does it
+  (query-limited + VM read, same user, no debug privilege). It is the fallback: a runner that knows the service's
+  settings should pass `-UiShift 40` (or `0`) itself, and then the pilot never looks at the service.
+- Not widened: `"mode": "highlight"` checkpoints (menu cursors; their colour test with the loose shape gate
+  matched other menus' items 30-50 px away), and any checkpoint with its own `"margin"`. A checkpoint whose element
+  also sits on another screen a little further sideways gets `"margin": 8` to keep today's search: a sweep of the
+  December pilot screenshots at `--ui-shift 40` found Wukong's load dialog matching `new_round` (0.89, 35 px; the
+  route checks `"if": "new_round"` right after it), the new-round dialog matching `quit_confirm` (0.81, 27 px) and
+  Stray's main menu matching `pause_menu` (its ENTER hint, 0.98, 16 px); those are pinned in their recipes. Run the
+  matrix with `--ui-shift 40` after adding or re-recording a checkpoint, over the screenshots of all the game's
+  recipes: scoring each screenshot only against its own run's recipe missed Expedition33's `load_confirm` on the
+  quit dialog (0.62 -> 0.85) and Tekken's `aq_skip_confirm` on the leave dialog (0.79 -> 0.84), pinned too.
+- A one-colour reference (`ending_black`, `dialog_band`) needs its own `"margin"`: it has no detail to find a shift
+  by, so a wider search only matches more screens. Next to the screen's edge it also slides off the picture, which
+  reads as black: Stray's menus matched `ending_black` (0.986 -> 0.997, threshold 0.995). selftest_robust checks it.
+- Not used for screens read from the game's own window (a `"source": "window"` recipe, `-NoInject`): only the
+  runtime's output is drawn shifted. That holds for `-UiShift` and the recipe's `"ui_shift"` too (pilot.log says so).
+- First that applies: a checkpoint's own `"margin"` (as written, never widened); `run --ui-shift N`
+  (`run-test -UiShift N`; `0` = never); the recipe's `"ui_shift": N`; the service.
+- With the guard off nothing changes: the same scores and the same pilot.log as before. With it on, pilot.log gets a
+  `ui shift:` line naming the source, and every reached / missed checkpoint its score, the offset where it was found
+  (`dx`, `dy`) and the margin; pilot-status.json a `ui_shift` block; result.json a note.
+- `checkpoint test` and `matrix` take `--ui-shift N` too (default 0), to check a recipe offline:
+  `gamepilot.py - matrix recipes\<Game>.json runs\*<Game>*\pilot\*.png --ui-shift 40` should match the same
+  screens as without it (other than the shifted ones).
+
+### Look on a miss
+
+Opt-in (`run --look-on-miss S`, `run-test -LookOnMiss S`; off by default): on the run's first checkpoint miss
+(`wait_for`, `seek`, `play_until`, `wait_gone`), after the `FAILED-*.png` shot, the pilot writes
+`look-request.json` (in `--look-dir`, default the pilot folder: `<run>\pilot`) and waits up to S s for
+`look-answer.json` naming one input. It presses it, waits 2 s and checks the screen once more: there = the run goes
+on (pilot.log `reached <cp> after the look`), not there = the failure as before (`FAILED-after-look.png`). No
+answer in time, an answer with another `id` or an input not on the list = the failure as before. A run without a
+miss never gets there: no file, no wait. Once per run; never for a dialog step or a recipe error. A request left
+open by a pilot that was killed while it waited is over at its `deadline` (`look wait` / `look answer` ignore it),
+and the next run with looks on in that folder closes it (`"outcome": "pilot_died"`).
+
+- Allowed inputs (the request's `allowed`): `none`, `esc`, the arrow keys, the failing step's own input (its
+  `press` key, `click` / `move` at its own point) and the recipe's `"look_inputs"` (key names, e.g.
+  `["enter"]` for a recipe whose author checked that Enter buys nothing on any screen the route can meet). Never a
+  free click, and no Enter / Space unless the step or the recipe names it: those can confirm a purchase or accept
+  terms.
+- For a Claude session driving the run: start the harness in the background with `-LookOnMiss 300`, and next to it,
+  also in the background, `gamepilot.py - look wait <run>\pilot --status <run>\pilot-status.json` (exit 0 with the
+  request printed, 1 when the pilot ended, 2 at `--timeout`): the session is only woken on a miss. Read the
+  request's `shot`, decide, then `gamepilot.py - look answer <run>\pilot esc --why "store promo"` (refused unless the
+  input is allowed). Or pass `-LookDir <folder>` to know the folder before the run folder exists.
+- result.json gets `pilot: look on the miss at step N: input esc, recovered` (or `no_answer`, `refused`,
+  `still_missing`); pilot-status.json `looks`. A measured run that needed a look is on record, and its timing
+  after the miss is not comparable.
 
 Before trusting a recipe, check that each screenshot matches only its own checkpoint(s) (a nested state, like a
 menu and its selected item, is fine): `.venv\Scripts\python gamepilot.py - matrix recipes\<Game>.json

@@ -32,6 +32,11 @@
 #   # the pilot then reads the left eye: -MopicSbs)
 #   ... -Game Hogwarts -Recipe Hogwarts-eyes -EyeSampler
 #
+#   # checkpoints are searched 40 px further sideways by themselves while the runtime service has Mopic XR's
+#   # convergence guard on (README "UI shift"); -UiShift sets it (0 = never). -LookOnMiss: on a checkpoint miss the
+#   # pilot asks the driving session for one corrective input (README "Look on a miss"), off by default
+#   ... -Game Hogwarts -Recipe Hogwarts -LookOnMiss 120
+#
 #   # start from a given save: copied over the recipe's "save_slot" before each run (the game's copy after the
 #   # run lands in <run>\save-after\); -RecipeVars fills the recipe's "vars" (${name} in its steps, gamepilot run --var)
 #   ... -Game Wukong -Recipe Wukong-save -SaveFile saves\wukong\x.sav -RecipeVars "play_s=180" -Label ladder
@@ -102,7 +107,10 @@ param(
     [switch]$EyeSampler,              # sample each eye on the Mopic display (analysis\eyesampler.py) during the recipe's measured segments (the whole observation without a recipe); needs MOPIC_MODE=sbs, implies -MopicSbs
     [string]$EyeSamplerArgs = "",     # more eyesampler.py sample arguments, e.g. "--hz 90 --y 0.4"
     [string]$EyeLumaLog = "",         # optional log with lines like "eye_luma left=0.183 right=0.179"
-    [string]$EyeLumaPattern = 'eye_luma\s+left=([0-9.]+)\s+right=([0-9.]+)'
+    [string]$EyeLumaPattern = 'eye_luma\s+left=([0-9.]+)\s+right=([0-9.]+)',
+    [string]$UiShift = "",            # -Recipe: px the checkpoints (without their own "margin") are searched further sideways (gamepilot --ui-shift; 0 = never). Default: the recipe's "ui_shift", else 40 while the runtime service has Mopic XR's convergence guard on. Not used for screens read from the game window ("source": "window", -NoInject)
+    [int]$LookOnMiss = 0,             # -Recipe: on a checkpoint miss the pilot waits up to this many s for one corrective input from the driving session (look-request.json / look-answer.json, README "Look on a miss"); 0 = off
+    [string]$LookDir = ""             # -LookOnMiss: folder of look-request.json / look-answer.json (default: <run>\pilot)
 )
 
 $ErrorActionPreference = "Stop"
@@ -1189,6 +1197,12 @@ if ($Recipe -ne "") {
 # the -SaveFile when none is given, so a run doesn't start from whatever an earlier run left in the slot. -NoSave
 # keeps the slot as it is (a ladder rung without "save")
 if ($NoSave -and ($SaveFile -ne "" -or $SaveAs -ne "" -or $SaveSlot -ne "")) { throw "-NoSave can't go with -SaveFile, -SaveSlot or -SaveAs" }
+if ($UiShift -ne "" -and $UiShift -notmatch '^\d+$') { throw "-UiShift must be a whole number of pixels (0 = never), got '$UiShift'" }
+if (($UiShift -ne "" -or $LookOnMiss -gt 0 -or $LookDir -ne "") -and $Recipe -eq "") { throw "-UiShift, -LookOnMiss and -LookDir need -Recipe" }
+if ($LookDir -ne "" -and $LookOnMiss -le 0) { throw "-LookDir needs -LookOnMiss" }
+# A folder as one quoted command-line argument: backslashes before the closing quote would escape it ("D:\x y\"
+# reaches the program as D:\x y" and takes the next arguments with it), so those are doubled
+function ConvertTo-QuotedArg([string]$Path) { return '"' + ($Path -replace '(\\+)$', '$1$1') + '"' }
 if ($NoSave -and $Recipe -ne "" -and $recipeJson.save_default) {
     Write-Host "Save: -NoSave, the recipe's save_default is not installed (the game's own progress as it is)"
 } elseif ($SaveFile -eq "" -and $Recipe -ne "" -and $recipeJson.save_default) {
@@ -1509,6 +1523,11 @@ for ($run = 1; $run -le $Runs; $run++) {
             if ($NoInject) { $pilotArgs += @("--source", "window") }
             elseif ($MopicSbs -and $recipeJson.source -eq "mopic") { $pilotArgs += @("--source", "mopic-sbs") }
             $pilotArgs += $PilotVarArgs
+            if ($UiShift -ne "") { $pilotArgs += @("--ui-shift", [string][int]$UiShift) }
+            if ($LookOnMiss -gt 0) {
+                $pilotArgs += @("--look-on-miss", "$LookOnMiss")
+                if ($LookDir -ne "") { $pilotArgs += @("--look-dir", (ConvertTo-QuotedArg $LookDir)) }
+            }
             $pilotProc = Start-Process -FilePath $PilotPython -ArgumentList $pilotArgs -WindowStyle Hidden -PassThru
             Write-Host "Pilot started (pid $($pilotProc.Id)), status: $pilotStatusPath"
         }
@@ -1568,6 +1587,11 @@ for ($run = 1; $run -le $Runs; $run++) {
             }
             if (Test-Path $pilotStatusPath) { try { $pilot = Get-Content $pilotStatusPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { } }
             if (-not $pilot) { $notes += "pilot wrote no status" }
+            # the run's checkpoints were searched wider (Mopic XR's guard) / someone looked at a miss: both on record
+            if ($pilot -and $pilot.ui_shift -and $pilot.ui_shift.px -gt 0) { $notes += "pilot: checkpoints searched $($pilot.ui_shift.margin_x) px sideways ($($pilot.ui_shift.source))" }
+            foreach ($look in @($pilot.looks | Where-Object { $_ })) {
+                $notes += "pilot: look on the miss at step $($look.step): input $(if ($look.input) { $look.input } else { '-' }), $($look.outcome)"
+            }
             if ($pilot -and $pilot.error_kind -eq "exit_timeout" -and -not $gameProc.HasExited) {
                 # quit through the menu, but the game never got to ExitProcess
                 $exitHang = $true
