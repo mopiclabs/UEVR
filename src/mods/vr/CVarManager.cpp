@@ -23,6 +23,7 @@
 #include "../VR.hpp"
 
 #include "CVarManager.hpp"
+#include "HudCutoutCVar.hpp"
 #include "HudCutoutPerEye.hpp"
 #include "HudCutoutSlateScan.hpp"
 #include "SatisfactoryRuntime.hpp"
@@ -1239,22 +1240,23 @@ void CVarManager::enforce_game_hud_character_cutouts(sdk::UGameEngine* engine) {
     // IConsoleVariable::Set at its default priority (ECVF_SetByCode), as UEVR's Lua set_int does: the console command
     // "polaris.UICharacterPriority 0" through UGameEngine::Exec left it at 1 (2026-11-20, three runs). From its first match on
     // the full game ignores that Set too, as for a variable set at a higher priority (2026-12-22: 1 -> 1 every time, with the
-    // game's own cut-out still in the HUD), so a refused write is retried with SetByConsole, also when the value goes back.
+    // game's own cut-out still in the HUD), so a refused write is repeated at the priority the variable has (HudCutoutCVar.hpp),
+    // also when the value goes back. SetByConsole as native_stereo_fix_set_by_console numbers it was refused as well.
     const auto exec = [variable](int32_t v) {
         CVarManager::record_global_command(std::format("polaris.UICharacterPriority {}", v), "game_hud_character_cutouts");
 
         try {
-            const auto text = std::to_wstring(v);
-            variable->Set(text.c_str());
+            const auto result = uevr::hud_cutout_cvar::set(*variable, v, [variable]() -> std::optional<uint32_t> {
+                const auto proof = uevr::cvar_existing_priority::read_flags(existing_priority_memory(), (uintptr_t)variable);
+                return proof ? std::optional{proof->flags} : std::nullopt;
+            });
 
-            if (variable->GetInt() != v) {
-                variable->Set(text.c_str(), native_stereo_fix_set_by_console);
-
-                if (const auto after = variable->GetInt(); after != v) {
-                    SPDLOG_WARN_ONCE("[HUDCutout] polaris.UICharacterPriority stays {} after setting it to {}, also with SetByConsole", after, v);
-                } else {
-                    SPDLOG_INFO_ONCE("[HUDCutout] polaris.UICharacterPriority refused {} at SetByCode and took it with SetByConsole", v);
-                }
+            if (result.value != v) {
+                SPDLOG_WARN_ONCE("[HUDCutout] polaris.UICharacterPriority stays {} after setting it to {} (flags 0x{:08x}, second write at priority 0x{:08x}; 0: not read / none)",
+                    result.value, v, result.flags, result.priority);
+            } else if (result.priority != 0) {
+                SPDLOG_INFO_ONCE("[HUDCutout] polaris.UICharacterPriority refused {} at SetByCode and took it at its own priority (flags 0x{:08x})",
+                    v, result.flags);
             }
         } catch (...) {
             SPDLOG_ERROR_ONCE("[HUDCutout] Setting polaris.UICharacterPriority threw");

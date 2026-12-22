@@ -2082,6 +2082,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/HellraiserCaptureLayout.hpp"
 	"src/mods/vr/HiFiRushRendererEntry.hpp"
 	"src/mods/vr/HudCutoutDxilReflect.hpp"
+	"src/mods/vr/HudCutoutCVar.hpp"
 	"src/mods/vr/HudCutoutPerEye.hpp"
 	"src/mods/vr/HudCutoutSlateScan.hpp"
 	"src/mods/vr/IXRTrackingSystemHook.hpp"

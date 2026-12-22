@@ -73,6 +73,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <exception>
@@ -84,6 +85,7 @@
 #include <dxgi1_4.h>
 
 #include "../../../src/mods/vr/HudCutoutSlateScan.cpp"
+#include "../../../src/mods/vr/HudCutoutCVar.hpp"
 #include "../../../src/mods/vr/HudCutoutPerEye.hpp"
 #include "Framework.hpp"
 
@@ -277,7 +279,102 @@ struct Eyes {
     D3D12_RECT st[2]{};         // stencil 1 rects (eye pixels)
 };
 
+// "cvar" (a process of its own, no D3D): "Hide in VR" writes a console variable that UE's rule guards: a Set below the
+// priority the value was last set with is ignored. The object has UE's layout (GetFlags in slot 3, flags at 0x18).
+struct FakeCVar {
+    virtual ~FakeCVar() {}
+    virtual const wchar_t* GetHelp() const { return L""; }
+    virtual void SetHelp(const wchar_t*) {}
+    virtual uint32_t GetFlags() const { return flags; }
+    void* help[2]{};
+    uint32_t flags{};
+    int32_t value{1};
+    int sets{};
+
+    void Set(const wchar_t* text, uint32_t set_by = 0x08000000) {
+        ++sets;
+        if ((set_by & 0xff000000) >= (flags & 0xff000000)) {
+            value = std::stoi(text);
+            flags = (flags & 0x00ffffff) | (set_by & 0xff000000);
+        }
+    }
+    int32_t GetInt() const { return value; }
+};
+
+// The same with another GetFlags: its layout is not the known one, so its flags must not be used.
+struct FakeCVarOther : FakeCVar {
+    uint32_t GetFlags() const override { return flags | (uint32_t)sets; }
+};
+
+static int cvar_stage() {
+    namespace priority = uevr::cvar_existing_priority;
+    const priority::Memory memory{nullptr,
+        [](void*, uintptr_t address, void* out, size_t size) {
+            SIZE_T copied{};
+            return ReadProcessMemory(GetCurrentProcess(), (const void*)address, out, size, &copied) && copied == size;
+        },
+        [](void*, uintptr_t address, size_t, bool executable) {
+            MEMORY_BASIC_INFORMATION r{};
+            return VirtualQuery((const void*)address, &r, sizeof(r)) && r.AllocationBase == GetModuleHandleW(nullptr) &&
+                (!executable || (r.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)));
+        }};
+    const auto write = [&](FakeCVar& var, int32_t v) {
+        return uevr::hud_cutout_cvar::set(var, v, [&]() -> std::optional<uint32_t> {
+            const auto proof = priority::read_flags(memory, (uintptr_t)&var);
+            return proof ? std::optional{proof->flags} : std::nullopt;
+        });
+    };
+    int bad = 0;
+    const auto expect = [&](const char* what, const FakeCVar& var, int32_t value, uint32_t by, int sets) {
+        const auto ok = var.value == value && (var.flags & 0xff000000) == by && var.sets == sets;
+        bad += ok ? 0 : 1;
+        std::printf("cvar %s: value %d (want %d), priority 0x%08x (want 0x%08x), writes %d (want %d) %s\n", what, var.value, value,
+            var.flags & 0xff000000, by, var.sets, sets, ok ? "ok" : "WRONG");
+    };
+
+    FakeCVar low{};
+    low.flags = 0x01000020;
+    write(low, 0);
+    expect("set by the game's settings, hide", low, 0, 0x08000000, 1);
+
+    for (const uint32_t held : {0x09000000u, 0x0a000000u, 0x0d000000u}) {
+        FakeCVar var{};
+        var.flags = held | 0x20;
+        var.Set(L"0");
+        const auto refused_default = var.value == 1;
+        var.Set(L"0", 0x09000000); // the first try at this fix
+        const auto refused_console = var.value == 1;
+        bad += refused_default && refused_console == (held > 0x09000000u) ? 0 : 1;
+        var = FakeCVar{};
+        var.flags = held | 0x20;
+        std::printf("cvar held at 0x%08x: a write at 0x08 %s, at 0x09 %s\n", held, refused_default ? "refused" : "taken",
+            refused_console ? "refused" : "taken");
+        write(var, 0);
+        expect("  hide", var, 0, held, 2);
+        write(var, 1);
+        expect("  put back", var, 1, held, 4);
+    }
+
+    FakeCVarOther other{};
+    other.flags = 0x0a000020;
+    const auto r = write(other, 0);
+    bad += r.priority == 0 && r.flags == 0 ? 0 : 1;
+    expect("flags not readable: no second write", other, 1, 0x0a000000, 1);
+
+    FakeCVar odd{};
+    odd.flags = 0x7f000020;
+    write(odd, 0);
+    expect("a priority no engine has: no second write", odd, 1, 0x7f000000, 1);
+
+    std::printf("%s\n", bad == 0 ? "REPRO PASS" : "REPRO FAIL");
+    return bad == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string{argv[1]} == "cvar") {
+        return cvar_stage();
+    }
+
     const bool menu = argc > 1 && std::string{argv[1]} == "menu";
     const bool gbv = !(argc > 1 && std::string{argv[1]} == "nogbv") && !menu;
     // stage 12's child sessions: "nogbv latch <profile dir> <frames> <exit|kill|menu-kill>"; exit code =
