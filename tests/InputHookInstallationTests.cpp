@@ -17,8 +17,8 @@
 
 namespace {
 using namespace std::chrono_literals;
-using uevr::input_hooks::acquire_shf_installation_lock;
-using uevr::input_hooks::requires_shf_installation_lock;
+using uevr::input_hooks::acquire_input_installation_lock;
+using uevr::input_hooks::requires_input_installation_lock;
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -52,25 +52,27 @@ DWORD protection(void* address) {
 
 void test_executable_guard() {
     for (const auto path : {
+             L"HogwartsLegacy.exe", L"HOGWARTSLEGACY.EXE", L"D:/Games/HogwartsLegacy.exe",
              L"SHf-Win64-Shipping.exe", L"shf-win64-shipping.exe",
              L"D:\\Steam\\SILENT HILL f\\SHf\\Binaries\\Win64\\SHf-Win64-Shipping.exe",
              L"D:/Games/SHf-Win64-SHIPPING.EXE", L"C:\\Games\\\u65e5\\SHf-Win64-Shipping.exe"}) {
-        require(requires_shf_installation_lock(path), "exact case-independent SHf basename opts in");
+        require(requires_input_installation_lock(path), "exact case-independent supported basename opts in");
     }
     const std::wstring long_path = L"C:\\" + std::wstring(512, L'a') + L"\\SHf-Win64-Shipping.exe";
-    require(requires_shf_installation_lock(long_path), "long complete executable path opts in");
+    require(requires_input_installation_lock(long_path), "long complete executable path opts in");
 
     for (const auto path : {
-             L"", L"C:\\Games\\SHf-Win64-Shipping.exe\\", L"SHf-Win64-Shipping.exe.bak",
+             L"", L"HogwartsLegacy.exe.bak", L"Other-HogwartsLegacy.exe", L"HogwartsLegacy.exe ",
+             L"C:/HogwartsLegacy.exe/Other.exe", L"C:\\Games\\SHf-Win64-Shipping.exe\\", L"SHf-Win64-Shipping.exe.bak",
              L"Other-SHf-Win64-Shipping.exe", L"SHf-Win64-Shipping.exe ", L"SHf-WinGDK-Shipping.exe",
              L"C:\\SHf-Win64-Shipping.exe\\Other.exe", L"SilentHill2-Win64-Shipping.exe",
              L"Hi-Fi-RUSH.exe", L"NASCAR26_Steam-Win64-Shipping.exe", L"prospi-Win64-Shipping.exe"}) {
-        require(!requires_shf_installation_lock(path), "other or incomplete executable names remain unchanged");
+        require(!requires_input_installation_lock(path), "other or incomplete executable names remain unchanged");
     }
     auto embedded_null = std::wstring{L"C:\\Games"};
     embedded_null.push_back(L'\0');
     embedded_null += L"\\SHf-Win64-Shipping.exe";
-    require(!requires_shf_installation_lock(embedded_null), "embedded NUL does not identify an executable");
+    require(!requires_input_installation_lock(embedded_null), "embedded NUL does not identify an executable");
 }
 
 void test_lock_scope() {
@@ -79,19 +81,19 @@ void test_lock_scope() {
     std::promise<void> other_done;
     auto other_ready = other_done.get_future();
     std::thread other([&] {
-        auto lock = acquire_shf_installation_lock(L"Other.exe", monitor);
+        auto lock = acquire_input_installation_lock(L"Other.exe", monitor);
         require(!lock.owns_lock(), "other games do not acquire even a contended mutex");
         other_done.set_value();
     });
     wait_ready(other_ready);
     other.join();
     {
-        auto nested = acquire_shf_installation_lock(L"SHf-Win64-Shipping.exe", monitor);
+        auto nested = acquire_input_installation_lock(L"SHf-Win64-Shipping.exe", monitor);
         require(nested.owns_lock(), "existing recursive monitor ownership remains supported");
     }
     held.unlock();
     try {
-        auto lock = acquire_shf_installation_lock(L"SHf-Win64-Shipping.exe", monitor);
+        auto lock = acquire_input_installation_lock(L"SHf-Win64-Shipping.exe", monitor);
         require(lock.owns_lock(), "SHf acquires the existing monitor");
         throw 1;
     } catch (int) {
@@ -109,9 +111,11 @@ void test_shared_trampoline_page() {
     std::recursive_mutex monitor;
     int unguarded_nx{};
     int unguarded_serialized{};
+    int guarded_executable{};
     constexpr int iterations = 30;
 
-    for (const bool guarded : {false, true}) {
+    for (const auto executable : {L"Other.exe", L"SHf-Win64-Shipping.exe", L"HogwartsLegacy.exe"}) {
+        const bool guarded = std::wstring_view{executable} != L"Other.exe";
         for (int iteration = 0; iteration < iterations; ++iteration) {
             DWORD old{};
             require(VirtualProtect(shared.data, 4096, PAGE_EXECUTE_READWRITE, &old) != FALSE,
@@ -146,13 +150,13 @@ void test_shared_trampoline_page() {
                 if (guarded) {
                     b_entered.set_value();
                 }
-                auto lock = acquire_shf_installation_lock(
-                    guarded ? L"SHf-Win64-Shipping.exe" : L"Other.exe", monitor);
-                require(lock.owns_lock() == guarded, "only SHf serializes the installation");
+                auto lock = acquire_input_installation_lock(
+                    executable, monitor);
+                require(lock.owns_lock() == guarded, "only qualified executables serialize the installation");
                 safetyhook::trap_threads(second.data, shared.data + 32, 5, [&] {
                     if (guarded) {
                         require(a_restored.load(std::memory_order_acquire),
-                            "second SHf protection change follows the first restore");
+                            "second guarded protection change follows the first restore");
                     } else {
                         b_entered.set_value();
                         wait_ready(a_finished);
@@ -164,7 +168,8 @@ void test_shared_trampoline_page() {
 
             const auto actual = protection(shared.data);
             if (guarded) {
-                require(actual == PAGE_EXECUTE_READWRITE, "SHf trampoline page remains executable");
+                require(actual == PAGE_EXECUTE_READWRITE, "guarded trampoline page remains executable");
+                ++guarded_executable;
             } else {
                 // Keep the control informative if a later SafetyHook independently fixes this race.
                 require(actual == PAGE_READWRITE || actual == PAGE_EXECUTE_READWRITE,
@@ -183,7 +188,7 @@ void test_shared_trampoline_page() {
     require(unguarded_nx == 0, "unguarded control leaves the shared page executable");
     std::cout << "Unguarded NX observations: " << unguarded_nx << '/' << iterations
               << "; unguarded writes serialized by SafetyHook: " << unguarded_serialized << '/' << iterations
-              << "; guarded executable restores: " << iterations << '/' << iterations << '\n';
+              << "; guarded executable restores: " << guarded_executable << '/' << 2 * iterations << std::endl;
 }
 } // namespace
 
