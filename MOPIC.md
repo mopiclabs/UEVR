@@ -212,8 +212,9 @@ array submit bypasses our live-resize holds and right-eye reuse (Known gaps), wh
   Active, so the guard only sees what that reuse leaves. The `VR_PerfLog` fallback note sits inside
   `if (!omit_native_fix_scene)`: a withheld frame is not a fallback.
 - Desktop Spectator Eye (`VR_DesktopSpectatorEye`, Auto / Left / Right; `docs/desktop-spectator-eye.md`). Auto picks
-  the same eye as before, but the mirror's crop was rewritten for every setting (it now stays inside the chosen eye),
-  so check the recipes' window references after this update.
+  the same eye as before, but the mirror's crop was rewritten for every setting. By the code the picture only changes
+  where the right eye is mirrored (the fix off) and an eye is wider in proportion than the window; Mopic's eyes are
+  narrower. Still check the recipes' window references once on this build.
 - Steam Frame Grips as Bumpers (`VR_SteamFrameGripsAsBumpers`) and Dune OpenVR World-Off Menus
   (`VR_Compatibility_DuneOpenVRWorldOffMenu`): OpenVR / Steam Frame only.
 
@@ -493,6 +494,16 @@ run by run, A B B A A B per title:
 - Hotkeys behind upstream's Where the Seeds Fall early return in `VR::on_frame` (Hozy with the Native Stereo Fix on and
   `VR_DisableVRKey=120`, one run per build): the menu key opened and closed the UEVR menu, and the VR key turned VR
   off (the game's own flat camera) and on again, the same on both builds. The relabel row's line came once on each.
+
+Results on 2026-12-25 (joeyhodge's `122026openvrparityp2` merged, branch `sync/122026openvrparityp2`; offline checks
+only, no game has run on this build yet):
+
+- `ctest` 44/46 on the test PC, configured with `-DUEVR_SUPPORT_PWSH=<Windows PowerShell 5.1>`. Neither failure is
+  the code's: `support-capture-safety-tests` needs PowerShell 7 (as in November), and
+  `kananlib-decode-window-configuration-tests` configures a nested project whose path passed Windows' length limit
+  in a deep worktree; the same script passes with a short test directory.
+- `perf-log-tests` and `tools\mopic-test\selftest\selftest_perf.py` pass: the PerfLog sources and CSV columns are the
+  ones from before the merge. The default DLL holds the `joeyhodge/122026openvrparityp2` tag and no Tracy string.
 
 ## Known gaps
 
