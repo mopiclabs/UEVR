@@ -12617,7 +12617,9 @@ bool looks_like_virtual_function_table(uintptr_t table) {
     }
 
     std::memcpy(entries.data(), reinterpret_cast<const void*>(table), sizeof(entries));
-    return utility::validation::has_executable_vtable_entries(entries);
+    // Mopic: upstream's has_executable_vtable_entries asks VirtualQuery, which walks the game's whole code section on
+    // each call (2.3 ms per frame on Hogwarts Legacy's render thread); the module-section table needs no system call.
+    return utility::validation::at_least<12, 6>([&](size_t i) { return is_executable_process_range(entries[i], 1); });
 }
 
 template <typename T>
