@@ -5,6 +5,7 @@
 #include <future>
 #include <optional>
 #include <unordered_set>
+#include <intrin.h>
 
 #include <safetyhook.hpp>
 #include <spdlog/spdlog.h>
@@ -18,6 +19,7 @@
 #include "Framework.hpp"
 #include "mods/GameSpecific.hpp"
 #include "mods/vr/PerfLog.hpp"
+#include "mods/vr/UE59D3D12PresentState.hpp"
 #include "render/D3D12Diagnostics.hpp"
 #include "render/ShaderOverrideRegistry.hpp"
 #include "mods/vr/HudCutoutPerEye.hpp"
@@ -1213,6 +1215,7 @@ void D3D12Hook::note_xr_session_ready() {
 
 HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags) {
     StartupPresentHoldTimer hold_timer{};
+    const uevr::ue59_present_state::PresentCallScope caller{reinterpret_cast<uintptr_t>(_ReturnAddress())};
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     return D3D12Hook::present_internal(swap_chain, sync_interval, flags, nullptr, false);
@@ -1220,6 +1223,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interva
 
 HRESULT WINAPI D3D12Hook::present1(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags, DXGI_PRESENT_PARAMETERS* params) {
     StartupPresentHoldTimer hold_timer{};
+    const uevr::ue59_present_state::PresentCallScope caller{0};
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     return D3D12Hook::present_internal(swap_chain, sync_interval, flags, params, true);

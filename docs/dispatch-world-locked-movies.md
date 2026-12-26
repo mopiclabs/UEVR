@@ -2,21 +2,22 @@
 
 This opt-in adapter addresses the AdHocMedia story movie behind Dispatch's
 already-working dedicated menus. It does not convert video to stereoscopic 3D.
-The original game draw and desktop presentation remain intact; OpenXR receives
-one opaque, world-locked movie quad visible to both eyes, followed by the normal
-dedicated game UI and framework layers.
+The original game draw and desktop presentation remain intact. OpenXR receives
+an opaque, world-locked quad; OpenVR receives a separate opaque standing-space
+overlay. Both retain ordinary Slate and framework UI.
 
 ## Test settings
 
-- Runtime: OpenXR; rendering method: Native. Native Fix may remain enabled.
+- Runtime: OpenXR or OpenVR (DX11/DX12); rendering method: Native.
+  Native Fix may remain enabled.
 - Compatibility: enable `Dispatch World-Locked Movies (Experimental)`.
 - Leave `2D Screen` off. The old Dispatch Auto2D writer is removed, including
   its media-player polling and widget fallback. Manual 2D is never overwritten.
 - Movie placement uses UI distance, height/size and X/Y offsets, but always
   stage space, even if UI Follow View is enabled. Menu layer settings are not
   changed. The full decoded aspect ratio is preserved, not cropped per eye.
-- Synced/AFR, Mono, DIBR, stereo emulation and OpenVR are excluded. An unsupported
-  executable or source leaves the original renderer in control.
+- Synced/AFR, Mono, DIBR, stereo emulation and OpenVR split-screen are excluded.
+  An unsupported executable or source leaves the original renderer in control.
 
 ## Ownership and cost
 
@@ -54,6 +55,22 @@ stage-space movie quad eligible to replace that frame's movie-bearing projection
 layer. Normal game/framework UI stays above it. No game render target is cleared,
 no final-backbuffer screenshot is used, and no persistent rendering mode changes.
 
+A direct clip change in the same live world and AdHocMedia subsystem may bridge
+the missing source for up to 180 ms. The publisher must verify the owners on
+both sides of its call; an update found by polling does not arm a hold.
+OpenXR uses the last released image; the
+adapter resubmits the exact previously accepted stage-space quad without
+reacquiring an image or retaining the old game's texture. The receipt must
+come from a recent successful fresh submit and match the current session,
+space, swapchain, extent and image revision. Holds do not refresh the deadline.
+A movie exit, a second unpresented clip change, failed submission, mode change,
+recenter or any new copy attempt revokes reuse. The ordinary presentation
+remains the fallback if any proof fails. On OpenVR, a same-frame overlay
+acceptance is required before substituting black eye images. OpenVR does not
+reuse the last image across a clip change. DX12 copies to an owned BGRA texture
+in pixel-shader-resource state, and replacing that texture waits for retirement
+by polling the old transfer queue after unbinding the overlay.
+
 ## Reviewed binary contract
 
 Dispatch-Win64-Shipping.exe, UE4.27.2, PE timestamp 1769654770, image size
@@ -81,7 +98,7 @@ additional heap lease and are rejected. The current mip-zero state is read from
 the validated resource state layout at that boundary and must be shader-read.
 It is checked again after acquiring the XR image. The copy transitions/restores
 only mip zero, never assumes that the remaining media mips share its state, and
-uses the same queue as the game and OpenXR graphics binding.
+uses the same queue as the game and the active runtime's graphics submission.
 
 ## Verification
 
@@ -91,7 +108,9 @@ WARP DX11/DX12 tests copy spatially distinct pixels from three-mip media sources
 to single-mip outputs, including alpha-zero pixels and every border. DX12 debug
 validation checks mip-zero restoration while other mips have different states.
 Mocked XR checks cover opaque BOTH-eye stage-space layer eligibility, ownership
-transfer, failed creation/enumeration and rollback.
+transfer, failed creation/enumeration and rollback. Handoff checks cover direct
+clip changes, exit/travel, successive cuts, expiration, changed XR ownership
+and failed submits.
 
 Build/test success is not HMD confirmation. Test DX11 and DX12 independently:
 playing, pause/menu, resume, movie-to-movie and movie-to-nonmovie transitions,
