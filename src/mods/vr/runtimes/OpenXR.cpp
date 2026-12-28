@@ -2389,9 +2389,27 @@ VRRuntime::Error OpenXR::update_input() {
 
     refresh_frame_controller_types();
 
-    if (this->get_current_interaction_profile_path(VRRuntime::Hand::LEFT) == XR_NULL_PATH &&
-        this->get_current_interaction_profile_path(VRRuntime::Hand::RIGHT) == XR_NULL_PATH)
-    {
+    // Mopic's runtime offers its keyboard and mouse as controllers and withdraws them after 2 s without input, but like
+    // upstream Monado it keeps reporting the last profile. There a hand counts as empty when its grip pose is inactive.
+    // Every other runtime is judged by the profile alone: a real controller that sleeps keeps its input every frame.
+    const auto no_controller = [this](VRRuntime::Hand hand) {
+        if (this->get_current_interaction_profile_path(hand) == XR_NULL_PATH) {
+            return true;
+        }
+
+        if (!this->is_mopic_display) {
+            return false;
+        }
+
+        XrActionStateGetInfo get_info{XR_TYPE_ACTION_STATE_GET_INFO};
+        get_info.subactionPath = this->hands[hand].path;
+        get_info.action = this->action_set.action_map["grippose"];
+
+        XrActionStatePose pose_state{XR_TYPE_ACTION_STATE_POSE};
+        return xrGetActionStatePose(this->session, &get_info, &pose_state) == XR_SUCCESS && !pose_state.isActive;
+    };
+
+    if (no_controller(VRRuntime::Hand::LEFT) && no_controller(VRRuntime::Hand::RIGHT)) {
         if (!this->input_idle_since.has_value()) {
             this->input_idle_since = input_now;
         } else if (input_now - *this->input_idle_since > std::chrono::seconds{2}) {
