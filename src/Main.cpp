@@ -9,7 +9,17 @@
 #include "Framework.hpp"
 #include "mods/vr/HudCutoutPerEye.hpp"
 
+#ifdef TRACY_ENABLE
+#include <utility/TracyProfiling.hpp>
+#endif
+
 void startup_thread(HMODULE poc_module) {
+#ifdef TRACY_ENABLE
+    if (!utility::profiling::start_process_lifetime_profiler(poc_module)) {
+        OutputDebugStringA("UEVR Tracy diagnostic backend: cannot pin module; refusing injection.\n");
+        return;
+    }
+#endif
     g_framework = std::make_unique<Framework>(poc_module);
 }
 
@@ -20,7 +30,7 @@ BOOL APIENTRY DllMain(HANDLE handle, DWORD reason, LPVOID reserved) {
 
     // The game is exiting (reserved != nullptr: ExitProcess, not FreeLibrary). Its other threads are already gone,
     // so tearing the framework down from the CRT's static destructors releases D3D objects into a driver that
-    // waits on those threads forever (TEKKEN 8 stayed in ~TextureContext -> dxgi -> Intel driver after quitting).
+    // waits on those threads forever (TEKKEN 8 Demo stayed in ~TextureContext -> dxgi -> Intel driver after quitting).
     // The OS reclaims everything anyway: leave the framework alone.
     if (reason == DLL_PROCESS_DETACH && reserved != nullptr) {
         hud_cutout_per_eye::on_process_exit();  // a clean quit: not a crash for the HUD cut-out latch
