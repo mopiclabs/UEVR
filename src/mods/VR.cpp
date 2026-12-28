@@ -2794,6 +2794,23 @@ bool VR::is_stalker2_native_fix_experiment_enabled() const {
         is_using_2d_screen()}.enabled();
 }
 
+bool VR::is_stalker2_openvr_pair_experiment_enabled() const {
+    const auto* runtime = get_runtime();
+    if (!runtime || !runtime->is_openvr() || !runtime->ready() ||
+        !m_stalker2_native_pair_experiment->value() || !is_native_stereo_fix_enabled() ||
+        !g_framework || !g_framework->is_dx12() || !is_using_native_stereo() || is_using_2d_screen() ||
+        is_extreme_compatibility_mode_enabled() || is_stereo_emulation_enabled() ||
+        is_splitscreen_compatibility_enabled() || is_sceneview_compatibility_enabled()) { return false; }
+    static const bool target = [] {
+        const auto path = utility::get_module_pathw(utility::get_executable());
+        return path && uevr::stalker2_native::is_executable(*path) &&
+            uevr::games::should_use_stalker2_ue55_native_fix_capture_layout(*path,
+                sdk::search_for_version(utility::get_executable()).value_or(L"0.00"),
+                sdk::get_file_version_info().dwFileVersionMS, true, true);
+    }();
+    return target;
+}
+
 bool VR::is_native_stereo_fix_texture_array_submit_enabled() const {
     const auto* runtime = get_runtime();
     // Config loads before the first on_frame assignment to m_is_d3d12.
@@ -4110,8 +4127,9 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     state->Gamepad.bLeftTrigger = gamepad_trigger_value(left_joystick, state->Gamepad.bLeftTrigger);
     state->Gamepad.bRightTrigger = gamepad_trigger_value(right_joystick, state->Gamepad.bRightTrigger);
 
-    const auto is_right_shoulder_down = is_gamepad_shoulder_pressed(right_joystick);
-    const auto is_left_shoulder_down = is_gamepad_shoulder_pressed(left_joystick);
+    const auto frame_grips_as_bumpers = m_steam_frame_grips_as_bumpers.value();
+    const auto is_right_shoulder_down = is_gamepad_shoulder_pressed(right_joystick, frame_grips_as_bumpers);
+    const auto is_left_shoulder_down = is_gamepad_shoulder_pressed(left_joystick, frame_grips_as_bumpers);
 
     if (is_right_shoulder_down) {
         state->Gamepad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
@@ -5492,11 +5510,12 @@ void VR::update_imgui_state_from_vr_controller_fallback() {
     state.Gamepad.bLeftTrigger = gamepad_trigger_value(left_joystick, state.Gamepad.bLeftTrigger);
     state.Gamepad.bRightTrigger = gamepad_trigger_value(right_joystick, state.Gamepad.bRightTrigger);
 
-    if (is_gamepad_shoulder_pressed(left_joystick)) {
+    const auto frame_grips_as_bumpers = m_steam_frame_grips_as_bumpers.value();
+    if (is_gamepad_shoulder_pressed(left_joystick, frame_grips_as_bumpers)) {
         state.Gamepad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
     }
 
-    if (is_gamepad_shoulder_pressed(right_joystick)) {
+    if (is_gamepad_shoulder_pressed(right_joystick, frame_grips_as_bumpers)) {
         state.Gamepad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
     }
 
@@ -6412,6 +6431,17 @@ void VR::update_shf_auto_2d_mode(sdk::UGameEngine* engine) {
     }
 }
 
+bool VR::wants_dispatch_openvr_movie() const {
+    return m_compatibility_dispatch_world_locked_movies->value() && is_dispatch_executable() &&
+        is_openvr_native_layer_mode() && !m_disable_overlay && is_hmd_active();
+}
+
+bool VR::wants_dune_openvr_world_off_menu() const {
+    return m_compatibility_dune_openvr_world_off_menu->value() && m_is_d3d12 &&
+        is_dune_awakening_executable_cached() && is_openvr_native_layer_mode() &&
+        is_hmd_active() && is_gui_enabled() && !m_disable_overlay;
+}
+
 void VR::update_dispatch_movie_state(sdk::UGameEngine* engine) {
     if (!is_dispatch_executable()) { return; }
     const auto runtime = get_runtime();
@@ -6419,7 +6449,8 @@ void VR::update_dispatch_movie_state(sdk::UGameEngine* engine) {
         true, m_compatibility_dispatch_world_locked_movies->value(),
         runtime && runtime->is_openxr(), is_using_native_stereo(), is_using_2d_screen(),
         is_stereo_emulation_enabled(),
-        g_framework->is_dx11(), g_framework->is_dx12()}, engine ? engine->get_world() : nullptr);
+        g_framework->is_dx11(), g_framework->is_dx12(), wants_dispatch_openvr_movie()},
+        engine ? engine->get_world() : nullptr);
 }
 
 void VR::update_mixtape_auto_2d_mode(sdk::UGameEngine* engine) {
@@ -8021,9 +8052,12 @@ void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
                 m_openxr->pipeline_states[now_frame].frame_count = now_frame;
             }
         } else {
-            const auto last_frame = (frame_count - 1) % m_openvr->pose_queue.size();
-            const auto now_frame = frame_count % m_openvr->pose_queue.size();
-            m_openvr->pose_queue[now_frame] = m_openvr->pose_queue[last_frame];
+            std::unique_lock lock{m_openvr->pose_mtx};
+            m_openvr->clone_render_pose_unsafe(frame_count - 1, frame_count);
+            if (is_dead_island_2_ue425_executable_cached() && is_using_strict_synchronized_afr() &&
+                m_openvr->pose_tags.contains(frame_count)) {
+                m_openvr->internal_frame_count = frame_count;
+            }
         }
 
         // Forcefully disable motion blur because it freaks out with AFR
@@ -9382,6 +9416,7 @@ void VR::on_present() {
 
 void VR::on_post_present() {
     utility::pacing::ScopedEvent pacing_post_present{utility::pacing::Stage::post_present};
+    FrameMark;
     FrameMarkNamed("Present");
     ZoneScopedN(__FUNCTION__);
 
@@ -9705,6 +9740,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
 
         if (m_desktop_fix->value()) {
             m_desktop_mirror_mode->draw("Desktop Spectator View Mode");
+            m_desktop_spectator_eye->draw("Desktop Spectator Eye");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", "Auto keeps the usual mirror. Left/Right select a verified Native Stereo eye on the desktop only. "
+                    "The mirror uses Auto if the requested eye is not ready, or in Synced/AFR and 2D Screen Mode.");
+            }
         }
 
         m_2d_screen_mode->draw("2D Screen Mode");
@@ -9833,7 +9873,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 "sun's shadow (Hozy).");
             if (stalker2_native_fix_requires_same_pass_cached()) {
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");
-                ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix and OpenXR double-wide only. Requires a validated render/RHI transaction; otherwise retains the existing path. Owned pair reuse is bounded to three frames/100 ms and costs additional GPU memory/bandwidth.");
+                ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix. Requires a validated render/RHI transaction. OpenXR uses its owned double-wide pair; OpenVR retains the verified eye textures and their matching pose. Pair reuse is bounded to three frames/100 ms.");
                 m_stalker2_sharpen_priority->draw("Experimental Stalker 2 Sharpening Priority");
                 ImGui::TextWrapped("Only frozen r.Tonemapper.Sharpen: after three verified mismatches, use its observed game priority without raising it to Console. No other CVar or game is affected. Stops when unfrozen or either experiment/Native Fix is disabled.");
             }
@@ -10013,6 +10053,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             ImGui::SameLine();
             m_swap_controllers->draw("Left-handed Controller Inputs");
             m_dpad_shifting_method->draw("DPad Shifting Method");
+            m_steam_frame_grips_as_bumpers.draw("Steam Frame Grips as Bumpers");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", "Adds Steam Frame grip clicks to LB/RB without replacing the physical bumpers. "
+                    "Follows Left-handed Controller Inputs.");
+            }
 
             ImGui::TreePop();
         }
@@ -10588,11 +10633,15 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 }
             }
             if (is_dune_awakening_executable_cached()) {
+                m_compatibility_dune_openvr_world_off_menu->draw("Dune OpenVR World-Off Menus (Experimental)");
+                if (m_compatibility_dune_openvr_world_off_menu->value()) {
+                    ImGui::TextWrapped("Steam DX12 Native Stereo only. Uses the validated Slate image when Dune stops drawing the world. Does not enable Mono on OpenVR.");
+                }
                 m_compatibility_dune_true_stereo->draw("Dune: Awakening True Stereo (Experimental)");
                 if (m_compatibility_dune_true_stereo->value()) {
                     ImGui::TextWrapped(
-                        "Dune only: applies per-eye position and OpenXR lens terms while preserving the game's depth projection through its verified "
-                        "view-extension callbacks. Requires DX12 + OpenXR + Synchronized Sequential. Other modes "
+                        "Dune only: applies per-eye position and runtime lens terms while preserving the game's depth projection through its verified "
+                        "view-extension callbacks. Requires DX12 and Synchronized Sequential on OpenXR or OpenVR. Other modes "
                         "and unsafe frames fall back to the existing head-tracked mono path.");
                 }
 
@@ -11191,10 +11240,10 @@ bool VR::is_native_frame_source(vr::VRInputValueHandle_t source) const {
         ((frame_mask & 2u) != 0 && source == m_right_joystick);
 }
 
-bool VR::is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source) const {
+bool VR::is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source, bool frame_grips_as_bumpers) const {
     const bool frame = is_native_frame_source(source);
     return uevr::steam_frame::shoulder_pressed(frame, is_action_active(m_action_grip, source),
-        frame ? read_digital_input(m_action_bumper, source) : uevr::steam_frame::DigitalInput{});
+        frame ? read_digital_input(m_action_bumper, source) : uevr::steam_frame::DigitalInput{}, frame_grips_as_bumpers);
 }
 
 uint8_t VR::gamepad_trigger_value(vr::VRInputValueHandle_t source, uint8_t existing) const {
@@ -11394,6 +11443,7 @@ void VR::set_standing_origin(const Vector4f& origin) {
     std::unique_lock _{ get_runtime()->pose_mtx };
     
     m_standing_origin = origin;
+    if (m_compatibility_dispatch_world_locked_movies->value()) { uevr::dispatch_movie::invalidate_presentation(); }
 }
 
 glm::quat VR::get_rotation_offset() {
@@ -11418,6 +11468,7 @@ void VR::recenter_view() {
     const auto new_rotation_offset = glm::normalize(glm::inverse(utility::math::flatten(glm::quat{get_rotation(0)})));
 
     set_rotation_offset(new_rotation_offset);
+    if (m_compatibility_dispatch_world_locked_movies->value()) { uevr::dispatch_movie::invalidate_presentation(); }
 }
 
 void VR::recenter_horizon() {
@@ -11426,6 +11477,7 @@ void VR::recenter_horizon() {
     const auto new_rotation_offset = glm::normalize(glm::inverse(glm::quat{get_rotation(0)}));
 
     set_rotation_offset(new_rotation_offset);
+    if (m_compatibility_dispatch_world_locked_movies->value()) { uevr::dispatch_movie::invalidate_presentation(); }
 }
 
 void VR::gamepad_snapturn(XINPUT_STATE& state) {
