@@ -21,6 +21,7 @@
 
 #include "d3d12/CommandContext.hpp"
 #include "d3d12/NativePairSnapshot.hpp"
+#include "d3d12/MopicLeftOnlyProbe.hpp"
 #include "d3d12/TextureContext.hpp"
 #include "DispatchMovieOpenXR.hpp"
 #include "DesktopSpectator.hpp"
@@ -297,6 +298,7 @@ private:
         bool native_stereo_fix_live{}; // VR_PerfLog: a Native Stereo Fix submit carries this frame's right eye
     };
     MopicDoubleWideResult submit_mopic_double_wide(MopicDoubleWideSubmit&& submit);
+    d3d12::MopicLeftOnlyProbe m_mopic_left_only_probe{};
     // The Native Stereo Fix puts the eyes side by side at the top left, each the size of an eye.
     static void set_native_pair_content(VR* vr, uint32_t eye_width, uint32_t eye_height);
     uint64_t m_last_native_fix_guarded_serial{};

@@ -70,3 +70,7 @@
     bool is_experiment_right_eye_rt_share_cull_gather() const {
         return m_experiment_right_eye_rt_share_cull_gather->value();
     }
+
+    // VR_MopicMovedViewOptions (default on): stereo, the picture's place and movies in both eyes on UE4 engines with moved
+    // view options (vr/MopicMovedViewOptions.hpp). No effect on any other engine.
+    bool is_moved_view_options_fix_enabled() const { return m_mopic_moved_view_options->value(); }

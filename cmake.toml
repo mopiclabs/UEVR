@@ -390,6 +390,28 @@ add_test(NAME autores-policy-tests COMMAND autores-policy-tests)
 set_tests_properties(autores-policy-tests PROPERTIES TIMEOUT 30)
 """
 
+[target.scene-view-rects-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/SceneViewRectsTests.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+cmake-after = """
+add_test(NAME scene-view-rects-tests COMMAND scene-view-rects-tests)
+set_tests_properties(scene-view-rects-tests PROPERTIES TIMEOUT 30)
+"""
+
+[target.system-resolution-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/SystemResolutionTests.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+cmake-after = """
+add_test(NAME system-resolution-tests COMMAND system-resolution-tests)
+set_tests_properties(system-resolution-tests PROPERTIES TIMEOUT 30)
+"""
+
 [target.slate-pose-handoff-policy-tests]
 condition = "compatibility-policy-tests"
 type = "executable"

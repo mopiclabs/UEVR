@@ -6996,6 +6996,7 @@ void D3D12Component::on_reset(VR* vr) {
     // The frozen Native Fix pairs reference the same sources (and were sized for the old swapchain).
     m_native_pair.retire();
     m_native_pair_in_use = false;
+    m_mopic_left_only_probe.reset(); // Mopic
 
     for (auto& ctx : m_openvr.left_eye_tex) {
         ctx.reset();

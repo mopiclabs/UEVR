@@ -121,6 +121,7 @@
 #include "B1RendererFallback.hpp"
 #include "SlateViewportOffset.hpp"
 #include "MopicNativeStereoPass.hpp"
+#include "MopicMovedViewOptions.hpp"
 #include "SatisfactoryRuntime.hpp"
 #include "SifuMeshCommands.hpp"
 #include "DuneFrameHandoff.hpp"
@@ -15946,6 +15947,8 @@ void* FFakeStereoRenderingHook::engine_tick_hook(sdk::UGameEngine* engine, float
         mod->on_pre_engine_tick(engine, delta);
     }
 
+    uevr::moved_view_options::on_engine_tick(); // Mopic
+
     void* result = nullptr;
 
     perf_tick.begin_tick();
@@ -25402,6 +25405,7 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
     } else {
         std::memcpy(native_view_rect.bounds, init_options->view_rect, sizeof(native_view_rect.bounds));
         std::memcpy(native_constrained_view_rect.bounds, init_options->constrained_view_rect, sizeof(native_constrained_view_rect.bounds));
+        uevr::moved_view_options::on_view(init_options, native_view_rect.bounds, native_constrained_view_rect.bounds); // Mopic
         const auto* values = reinterpret_cast<const float*>(&init_options->projection_matrix);
         validate_projection(values);
         hash_projection(values, sizeof(init_options->projection_matrix));
@@ -33759,6 +33763,8 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
         return;
     }
 
+    uevr::moved_view_options::on_adjust_view_rect_begin(*w, *h); // Mopic
+
     static bool index_starts_from_one = true;
     const bool medium_one_based_eye_pass = medium_is_current_game();
 
@@ -33818,6 +33824,8 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
         (VR::get()->is_using_native_stereo() && subnautica2_shipping_dx12_runtime() != nullptr)) {
         *x += *w * true_index;
     }
+
+    uevr::moved_view_options::on_adjust_view_rect_end(*x, *y, *w, *h); // Mopic
 }
 
 __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(

@@ -65,6 +65,7 @@
 #include "GameSpecific.hpp"
 #include "vr/KtjLOpenXRFactory.hpp"
 #include "vr/PerfLog.hpp"
+#include "vr/MopicMovedViewOptions.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -118,7 +119,8 @@ const OpenXRResolutionReconfigurePolicy& openxr_legacy_live_policy() {
 }
 
 bool is_older_ue4(const OpenXRResolutionReconfigurePolicy& policy) {
-    return policy.version.starts_with("4.") || policy.version.starts_with("file_version_4.");
+    return !uevr::moved_view_options::is_widening_eye() && // Mopic
+        (policy.version.starts_with("4.") || policy.version.starts_with("file_version_4."));
 }
 }
 
@@ -9284,6 +9286,7 @@ void VR::on_present() {
 
     if (runtime->is_openxr()) {
         update_autores();
+        uevr::moved_view_options::on_present(); // Mopic
     }
 
     m_fake_stereo_hook->on_frame();
