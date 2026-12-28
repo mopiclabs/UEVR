@@ -1826,6 +1826,7 @@ private:
     // VR_AutoRes back on after the user turned it off).
     const ModInt32::Ptr m_mopic_config_version{ ModInt32::create("Mopic_ConfigVersion", 4, true) };
     const ModToggle::Ptr m_mopic_force_windowed_fullscreen{ ModToggle::create(generate_name("MopicForceWindowedFullscreen"), true) };
+    const ModToggle::Ptr m_mopic_moved_view_options{ ModToggle::create(generate_name("MopicMovedViewOptions"), true) };
     // VR_GameHUDCharacterCutouts' combo: the list shows Hide / Cut out for each eye / Game's own, while the stored number
     // keeps its meaning across builds (0 / 3 / 2; see normalise_hud_cutout_value for the removed 1), so configs, the
     // harness and plugins that set 0, 2 or 3 are unchanged. ModCombo stores the list index, hence the mapping.
@@ -2247,6 +2248,7 @@ public:
             *m_release_replaced_view_states,
             *m_mopic_config_version,
             *m_mopic_force_windowed_fullscreen,
+            *m_mopic_moved_view_options,
             *m_game_hud_character_cutouts,
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,

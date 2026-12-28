@@ -9,6 +9,7 @@
 
 #include "../VR.hpp"
 #include "PerfLog.hpp"
+#include "MopicMovedViewOptions.hpp"
 #include "MopicNativeSubmitD3D12.hpp"
 
 namespace vrmod {
@@ -117,9 +118,20 @@ D3D12Component::MopicDoubleWideResult D3D12Component::submit_mopic_double_wide(M
                 : static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(m_scene_capture_accepted_at - live_resize_at).count()));
     }
 
+    // A full-screen movie the game draws into its main target only (MopicLeftOnlyPicture.hpp).
+    const bool left_only_picture =
+        uevr::moved_view_options::active() &&
+        native_stereo_fix_live && native_left_source_fits &&
+        !use_native_array_submit && !submit.stalker_exact &&
+        !shf_using_mono_expansion && !dune_using_hmd_mono_expansion &&
+        // A frame without a right eye of its own keeps the last answer.
+        (native_stereo_packet == nullptr ? m_mopic_left_only_probe.left_only()
+            : m_mopic_left_only_probe.update(backbuffer.Get(), scene_source_state, m_scene_capture_tex.texture.Get(),
+                D3D12_RESOURCE_STATE_RENDER_TARGET, native_eye_width, native_eye_height));
+
     MopicDoubleWideResult result{false, native_stereo_fix_live};
 
-    if (native_stereo_resize_hold || source_resize_hold) {
+    if (native_stereo_resize_hold || source_resize_hold || left_only_picture) {
         if (source_resize_hold) {
             SPDLOG_INFO_EVERY_N_SEC(1, "[autores] Render target took the new size; left eye in both halves for {} ms",
                 source_hold.count());

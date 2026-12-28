@@ -1173,6 +1173,90 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	unset(CMKR_SOURCES)
 endif()
 
+# Target scene-view-rects-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET scene-view-rects-tests)
+	set(scene-view-rects-tests_SOURCES "")
+
+	list(APPEND scene-view-rects-tests_SOURCES
+		"tests/SceneViewRectsTests.cpp"
+	)
+
+	list(APPEND scene-view-rects-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${scene-view-rects-tests_SOURCES})
+	add_executable(scene-view-rects-tests)
+
+	if(scene-view-rects-tests_SOURCES)
+		target_sources(scene-view-rects-tests PRIVATE ${scene-view-rects-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT scene-view-rects-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${scene-view-rects-tests_SOURCES})
+
+	target_compile_features(scene-view-rects-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(scene-view-rects-tests PRIVATE
+		"src/"
+	)
+
+	add_test(NAME scene-view-rects-tests COMMAND scene-view-rects-tests)
+	set_tests_properties(scene-view-rects-tests PROPERTIES TIMEOUT 30)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
+# Target system-resolution-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET system-resolution-tests)
+	set(system-resolution-tests_SOURCES "")
+
+	list(APPEND system-resolution-tests_SOURCES
+		"tests/SystemResolutionTests.cpp"
+	)
+
+	list(APPEND system-resolution-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${system-resolution-tests_SOURCES})
+	add_executable(system-resolution-tests)
+
+	if(system-resolution-tests_SOURCES)
+		target_sources(system-resolution-tests PRIVATE ${system-resolution-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT system-resolution-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${system-resolution-tests_SOURCES})
+
+	target_compile_features(system-resolution-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(system-resolution-tests PRIVATE
+		"src/"
+	)
+
+	add_test(NAME system-resolution-tests COMMAND system-resolution-tests)
+	set_tests_properties(system-resolution-tests PROPERTIES TIMEOUT 30)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
 # Target slate-pose-handoff-policy-tests
 if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	set(CMKR_TARGET slate-pose-handoff-policy-tests)
@@ -1971,8 +2055,12 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/HudCutoutSlateScan.cpp"
 	"src/mods/vr/IXRTrackingSystemHook.cpp"
 	"src/mods/vr/KtjLOpenXRFactory.cpp"
+	"src/mods/vr/MopicMovedViewOptions.cpp"
 	"src/mods/vr/MopicNativeSubmitD3D11.cpp"
 	"src/mods/vr/MopicNativeSubmitD3D12.cpp"
+	"src/mods/vr/MopicSystemResolution.cpp"
+	"src/mods/vr/MopicUiLayout.cpp"
+	"src/mods/vr/MopicViewportSize.cpp"
 	"src/mods/vr/OverlayComponent.cpp"
 	"src/mods/vr/PerfLog.cpp"
 	"src/mods/vr/RenderTargetPoolHook.cpp"
@@ -1980,6 +2068,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/UE57SlateSymbols.cpp"
 	"src/mods/vr/d3d12/CommandContext.cpp"
 	"src/mods/vr/d3d12/DirectXTK.cpp"
+	"src/mods/vr/d3d12/MopicLeftOnlyProbe.cpp"
 	"src/mods/vr/d3d12/NativePairSnapshot.cpp"
 	"src/mods/vr/d3d12/TextureContext.cpp"
 	"src/mods/vr/runtimes/OpenVR.cpp"
@@ -2101,9 +2190,15 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/KtjLRendererEntry.hpp"
 	"src/mods/vr/KtjLShadowGather.hpp"
 	"src/mods/vr/KtjLShadowGatherHook.hpp"
+	"src/mods/vr/MopicLeftOnlyPicture.hpp"
+	"src/mods/vr/MopicMovedViewOptions.hpp"
 	"src/mods/vr/MopicNativeStereoPass.hpp"
 	"src/mods/vr/MopicNativeSubmitD3D11.hpp"
 	"src/mods/vr/MopicNativeSubmitD3D12.hpp"
+	"src/mods/vr/MopicSceneViewRects.hpp"
+	"src/mods/vr/MopicSystemResolution.hpp"
+	"src/mods/vr/MopicUiLayout.hpp"
+	"src/mods/vr/MopicViewportSize.hpp"
 	"src/mods/vr/NativeFrameDiagnostics.hpp"
 	"src/mods/vr/NativeFrameDiagnosticsJson.hpp"
 	"src/mods/vr/NativeOpenXRArrayD3D12.hpp"
@@ -2159,6 +2254,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/d3d12/ComPtr.hpp"
 	"src/mods/vr/d3d12/CommandContext.hpp"
 	"src/mods/vr/d3d12/DirectXTK.hpp"
+	"src/mods/vr/d3d12/MopicLeftOnlyProbe.hpp"
 	"src/mods/vr/d3d12/NativePairSnapshot.hpp"
 	"src/mods/vr/d3d12/TextureContext.hpp"
 	"src/mods/vr/runtimes/OpenVR.hpp"
