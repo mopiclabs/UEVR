@@ -1,6 +1,6 @@
 @echo off
 rem Builds and runs the "Cut out for each eye" standalone repro (per_eye_repro.cpp): debug layer + GPU-based validation,
-rem then once without the debug layer, as another game's process, stage 28 and a long menu on their own and the console variable "Hide in VR" writes (six REPRO PASS). Usage: build-run.bat <output folder>
+rem then once without the debug layer, as another game's process, stage 28 and a long menu on their own, the console variable "Hide in VR" writes and the UI on the screen plane (seven REPRO PASS). Usage: build-run.bat <output folder>
 set NoDefaultCurrentDirectoryInExePath=
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
 set SRC=%~dp0
@@ -26,3 +26,5 @@ rem a long menu before the first fight (the session's first frames, so in its ow
 per-eye-repro.exe menu || exit /b 1
 rem the console variable "Hide in VR" writes, held at a higher priority (no D3D)
 per-eye-repro.exe cvar || exit /b 1
+rem the UI quad on the screen plane against a model of the runtime (no D3D)
+per-eye-repro.exe plane || exit /b 1

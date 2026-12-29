@@ -422,6 +422,15 @@ void process_event(const Event& e) {
 std::mutex g_map_mutex{};
 float g_map[8]{};  // {A_Rx, B_Rx, A_Ry, B_Ry, A_Lx, B_Lx, A_Ly, B_Ly}
 bool g_map_ok{};
+float g_plane{};       // the screen plane's distance from the eyes (0: not known yet)
+float g_plane_move{1.0f};  // the last quad's distance over the one it came with, for the log
+
+void quat_mul(const float a[4], const float b[4], float out[4]) {
+    out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
 
 void quat_rotate(const float q[4], const float v[3], float out[3]) {
     const float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
@@ -1090,16 +1099,24 @@ void log_locked() {
         return;
     }
 
+    float plane{}, plane_move{};
+    {
+        std::scoped_lock _{g_map_mutex};
+        plane = g_plane;
+        plane_move = g_plane_move;
+    }
+
     const auto& c = g_count;
     spdlog::info("[HUDCutout] Cut out for each eye (10 s): cut {} | not cut: warm-up {}, no mapping {}, no fresh eye pair {}, no usable "
                  "rects {}, size / format change {}, pass not ready {} | eye pairs: found {}, no Slate read {}, read not copied {}, "
                  "no left eye {}, two or more {} | captures skipped {} | buffers released while referenced (deferred) {} | HUD lists run with "
                  "the stencil they read cleared {}; left with the game's own cut: no read since the last present {}, state not known {}, the "
                  "list uses the target itself {}, render pass or not a direct list {}, no buffer or list {} | marked HUD frames without a clear {} "
-                 "(hidden for the session at {} in a row with fighters) | marked HUD frames before any fighters {} | targets dropped {}",
+                 "(hidden for the session at {} in a row with fighters) | marked HUD frames before any fighters {} | targets dropped {} | screen plane at {:.3f}, the UI quad moved there x{:.3f}",
         c.rendered, c.warmup, c.no_mapping, c.no_pair, c.no_rects, c.size_mismatch, c.not_ready, c.pair_ok, c.pair_no_read,
         c.pair_read_not_captured, c.pair_no_other, c.pair_many_others, c.capture_skipped, c.retired_in_use, c.hud_cleared, c.no_hud_read,
-        c.no_state, c.own_use, c.no_place, c.no_objects, scan::uncleared_frames(), scan::UNCLEARED_MAX, scan::unseen_frames(), c.dropped);
+        c.no_state, c.own_use, c.no_place, c.no_objects, scan::uncleared_frames(), scan::UNCLEARED_MAX, scan::unseen_frames(), c.dropped,
+        plane, plane_move);
     g_count = Counters{};
     scan::log_window();
 }
@@ -1718,6 +1735,7 @@ void set_mode(bool on) {
     {
         std::scoped_lock _{g_map_mutex};
         g_map_ok = false;
+        g_plane = 0.0f;
     }
 
     spdlog::info("[HUDCutout] Cut out for each eye {}", on ? "on" : "off");
@@ -1945,24 +1963,101 @@ void execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     scan::on_execute(count, lists);
 }
 
-void note_quad_and_views(const float quad_pos[3], const float quad_rot[4], float quad_w, float quad_h,
-    const float left_pos[3], const float left_rot[4], const float left_fov[4],
-    const float right_pos[3], const float right_rot[4], const float right_fov[4]) {
+float plane_distance(const Eye (&eyes)[2], float last) {
+    const auto& [l, r] = eyes;
+    const float to_left[4]{-l.pose.q[0], -l.pose.q[1], -l.pose.q[2], l.pose.q[3]};
+    const float between[3]{r.pose.p[0] - l.pose.p[0], r.pose.p[1] - l.pose.p[1], r.pose.p[2] - l.pose.p[2]};
+    float apart[3]{};
+    quat_rotate(to_left, between, apart);
+    // how much further left the right eye's image lies on a plane at 1 m
+    const auto shift = 0.5f * (std::tan(l.fov[0]) - std::tan(r.fov[0]) + std::tan(l.fov[1]) - std::tan(r.fov[1]));
+    const auto distance = apart[0] / shift;
+    return apart[0] > 1e-3f && shift > 0.0f && std::isfinite(distance) ? distance : last;
+}
+
+bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance) {
+    if (!(distance > 0.0f)) {
+        return false;
+    }
+
+    const float ahead[3]{0.0f, 0.0f, -1.0f};
+    float forward[3]{};
+    quat_rotate(eyes[0].pose.q, ahead, forward);
+    // the head and the view's direction, in the quad's space
+    float from[3]{head.p[0], head.p[1], head.p[2]};
+    float quad_forward[3]{forward[0], forward[1], forward[2]};
+
+    if (quad.view_space) {
+        const float to_head[4]{-head.q[0], -head.q[1], -head.q[2], head.q[3]};
+        quat_rotate(to_head, forward, quad_forward);
+        std::fill(from, from + 3, 0.0f);
+    }
+
+    float eye_depth = 0.0f, quad_depth = 0.0f;  // ahead of the head
+
+    for (int i = 0; i < 3; ++i) {
+        eye_depth += forward[i] * (0.5f * (eyes[0].pose.p[i] + eyes[1].pose.p[i]) - head.p[i]);
+        quad_depth += quad_forward[i] * (quad.pose.p[i] - from[i]);
+    }
+
+    const auto move = (distance + eye_depth) / quad_depth;
+
+    if (quad_depth < 0.05f || !(move > 0.0f) || !(std::abs(move - 1.0f) >= 1e-3f)) {
+        return false;
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        quad.pose.p[i] = from[i] + (quad.pose.p[i] - from[i]) * move;
+    }
+
+    quad.size[0] *= move;
+    quad.size[1] *= move;
+    return true;
+}
+
+bool map_quad(const Quad& quad, const Pose& head, const Eye (&eyes)[2], float map[8]) {
+    Pose at = quad.pose;
+
+    if (quad.view_space) {
+        quat_mul(head.q, quad.pose.q, at.q);
+        quat_rotate(head.q, quad.pose.p, at.p);
+
+        for (int i = 0; i < 3; ++i) {
+            at.p[i] += head.p[i];
+        }
+    }
+
+    // the height of the screen at 1 m: the runtime's factor for the size
+    const auto& fov = eyes[0].fov;
+    const auto fit = (std::tan(fov[2]) - std::tan(fov[3])) / (1.0f + FOV_MARGIN);
+    const auto w = quad.size[0] * fit;
+    const auto h = quad.size[1] * fit;
+    const auto& [l, r] = eyes;
+    return eye_mapping(at.p, at.q, w, h, r.pose.p, r.pose.q, r.fov, map) && eye_mapping(at.p, at.q, w, h, l.pose.p, l.pose.q, l.fov, map + 4);
+}
+
+void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], bool note) {
     if (!g_mode.load(std::memory_order_relaxed)) {
         return;
     }
 
-    const auto w = quad_w * QUAD_FIT_K;
-    const auto h = quad_h * QUAD_FIT_K;
-    float r[4]{}, l[4]{};
-    const bool ok = eye_mapping(quad_pos, quad_rot, w, h, right_pos, right_rot, right_fov, r) &&
-        eye_mapping(quad_pos, quad_rot, w, h, left_pos, left_rot, left_fov, l);
     std::scoped_lock _{g_map_mutex};
-    g_map_ok = ok;
 
-    if (ok) {
-        std::copy(r, r + 4, g_map);
-        std::copy(l, l + 4, g_map + 4);
+    if (note) {
+        g_plane = plane_distance(eyes, g_plane);
+    }
+
+    const auto height = quad.size[1];
+    to_plane(quad, head, eyes, g_plane);
+
+    if (note) {
+        float map[8]{};
+        g_plane_move = height > 0.0f ? quad.size[1] / height : 1.0f;
+        g_map_ok = map_quad(quad, head, eyes, map);
+
+        if (g_map_ok) {
+            std::copy(map, map + 8, g_map);
+        }
     }
 }
 

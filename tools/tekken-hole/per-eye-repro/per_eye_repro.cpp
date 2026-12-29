@@ -64,6 +64,10 @@
 //    showed, UNSEEN_MAX is 1800): the session stays usable, the crash latch is not armed; then a scene: armed, and cut
 // "other-game" (run on its own): the process is not TEKKEN 8's: the mode does not turn on, no hook is installed, the stencil
 //    keeps its fighters, nothing is cut
+// "plane" (run on its own, no D3D): the UI quad on the screen plane, against a model of how the Mopic XR runtime answers the
+//    views and draws a quad, on three screens, viewers beside the middle and five strengths: at rest the quad is bit for bit
+//    what it was; pulled, and with the UI moved or resized in the settings, the cut stays on the fighter whether the runtime
+//    moves the quad or not; views of another frame; no 3D; the runtime from before 2026-12-28; the mode off
 // Pass: no debug-layer warning / error, device not removed, every check holds.
 #define NOMINMAX
 #include <cmath>
@@ -370,9 +374,253 @@ static int cvar_stage() {
     return bad == 0 ? 0 : 1;
 }
 
+// "plane" (a process of its own, no D3D): the UI quad on the screen plane. A model of the Mopic XR runtime in double
+// precision - the two eyes behind a screen at `z0`, the views it answers, where and how large it draws a quad - against what
+// place_quad makes of those views.
+namespace plane {
+struct Rig {
+    const char* name;
+    double w, h, d;  // the screen and the eyes' distance from it (m)
+};
+constexpr Rig RIGS[]{{"15.6 inch 16:9", 0.34422, 0.1932, 0.42991}, {"32 inch 16:9", 0.7084, 0.3985, 0.70}, {"16:10", 0.3446, 0.2154, 0.50}};
+constexpr double MARGIN = 0.04, UI_PX = 3840.0;
+
+struct Viewer {
+    double x{}, y{};  // beside and above the middle (m)
+    double rho{0.35}, ipd{0.063};
+};
+
+struct Scene {
+    pe::Eye eyes[2]{};     // as the app gets them, in the head's space
+    double at[2][2]{};     // the eyes' x, y there
+    double tan[2][4]{};    // left, right, up, down
+    double fit{};          // the runtime's factor for a quad's size
+    double z0{};
+};
+
+Scene make(const Rig& r, const Viewer& v, double z0, bool scaled_margin = false) {
+    const double half = std::tan(30.0 * 3.14159265358979323846 / 180.0);
+    const double s = half / (r.w / 2 / r.d), a = s * z0 / r.d, sep = v.rho / s;
+    Scene out{};
+    out.fit = half / (0.5 * r.w / r.h);
+    out.z0 = z0;
+
+    for (int e = 0; e < 2; ++e) {
+        const double x = a * sep * (v.x + (e == 0 ? -0.5 : 0.5) * v.ipd), y = a * sep * v.y;
+        double t[4]{(-r.w * a / 2 - x) / z0, (r.w * a / 2 - x) / z0, (r.h * a / 2 - y) / z0, (-r.h * a / 2 - y) / z0};
+        const double mx = MARGIN / 2 * (t[1] - t[0]), my = MARGIN / 2 * (t[2] - t[3]);
+
+        if (scaled_margin) {  // Mopic XR before 2026-12-28: each side's tangent
+            for (auto& i : t) { i *= 1.0 + MARGIN; }
+        } else {
+            t[0] -= mx; t[1] += mx; t[2] += my; t[3] -= my;
+        }
+
+        out.at[e][0] = x;
+        out.at[e][1] = y;
+        out.eyes[e].pose.p[0] = (float)x;
+        out.eyes[e].pose.p[1] = (float)y;
+
+        for (int i = 0; i < 4; ++i) {
+            out.eyes[e].fov[i] = (float)std::atan(t[i]);
+            out.tan[e][i] = t[i];
+        }
+    }
+
+    return out;
+}
+
+// a rotation and a move applied to a pose
+pe::Pose moved(const pe::Pose& by, const pe::Pose& p) {
+    const auto &a = by.q, &b = p.q;
+    pe::Pose o{};
+    o.q[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    o.q[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    o.q[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    o.q[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    const auto &v = p.p;
+    const float t[3]{2 * (a[1] * v[2] - a[2] * v[1]), 2 * (a[2] * v[0] - a[0] * v[2]), 2 * (a[0] * v[1] - a[1] * v[0])};
+    o.p[0] = by.p[0] + v[0] + a[3] * t[0] + a[1] * t[2] - a[2] * t[1];
+    o.p[1] = by.p[1] + v[1] + a[3] * t[1] + a[2] * t[0] - a[0] * t[2];
+    o.p[2] = by.p[2] + v[2] + a[3] * t[2] + a[0] * t[1] - a[1] * t[0];
+    return o;
+}
+
+pe::Pose inverse(const pe::Pose& p) {
+    pe::Pose r{{-p.q[0], -p.q[1], -p.q[2], p.q[3]}, {}};
+    const pe::Pose back = moved(r, {{0, 0, 0, 1}, {-p.p[0], -p.p[1], -p.p[2]}});
+    std::copy(back.p, back.p + 3, r.p);
+    return r;
+}
+
+// The largest distance (UI pixels, 3840 wide) between where the runtime draws a point of the HUD in an eye's image and
+// where `map` says it is. `follows`: the runtime moves the quad to its screen plane (auto-convergence on).
+double off(const Scene& s, const pe::Quad& quad, const pe::Pose& head, const float map[8], bool follows) {
+    const auto v = quad.view_space ? quad.pose : moved(inverse(head), quad.pose);
+    const double f = follows ? s.z0 / -(double)v.p[2] : 1.0;
+    const double q[3]{v.p[0] * f, v.p[1] * f, -v.p[2] * f}, w = quad.size[0] * f * s.fit, h = quad.size[1] * f * s.fit;
+    double worst = 0.0;
+
+    for (int e = 0; e < 2; ++e) {
+        const auto& t = s.tan[e];
+        const auto* m = map + (e == 0 ? 4 : 0);
+        const auto image_x = [&](double u) { return ((q[0] + (u - 0.5) * w - s.at[e][0]) / q[2] - t[0]) / (t[1] - t[0]); };
+        const auto image_y = [&](double d) { return (t[2] - (q[1] + (0.5 - d) * h - s.at[e][1]) / q[2]) / (t[2] - t[3]); };
+
+        for (double c = 0.0; c <= 1.0; c += 0.125) {
+            const double dx = (m[0] + m[1] * c - image_x(c)) / (image_x(1) - image_x(0)) * UI_PX;
+            const double dy = (m[2] + m[3] * c - image_y(c)) / (image_y(1) - image_y(0)) * UI_PX * h / w;
+            worst = std::max(worst, std::hypot(dx, dy));
+        }
+    }
+
+    return worst;
+}
+
+struct Placed {
+    pe::Quad quad{};
+    float distance{};
+    float map[8]{};
+    bool moved{}, mapped{};
+};
+
+pe::Eye in_room(const pe::Pose& head, pe::Eye eye) {
+    eye.pose = moved(head, eye.pose);
+    return eye;
+}
+
+Placed place(const Scene& s, pe::Quad quad, const pe::Pose& head, float last = 0.0f) {
+    const pe::Eye eyes[2]{in_room(head, s.eyes[0]), in_room(head, s.eyes[1])};
+    Placed out{quad};
+    out.distance = pe::plane_distance(eyes, last);
+    out.moved = pe::to_plane(out.quad, head, eyes, out.distance);
+    out.mapped = pe::map_quad(out.quad, head, eyes, out.map);
+    return out;
+}
+
+// the quad stays where it is, and is cut for there
+Placed left_there(const Scene& s, const pe::Quad& quad, const pe::Pose& head) {
+    Placed out{quad};
+    const pe::Eye eyes[2]{in_room(head, s.eyes[0]), in_room(head, s.eyes[1])};
+    out.mapped = pe::map_quad(quad, head, eyes, out.map);
+    return out;
+}
+
+// the UI quad UEVR makes: `size` high, `distance` ahead of the head
+pe::Quad ui(const Rig& r, const pe::Pose& head, float distance, float size, bool view_space) {
+    const pe::Pose ahead{{0, 0, 0, 1}, {0, 0, -distance}};
+    return {view_space ? ahead : moved(head, ahead), {(float)(size * r.w / r.h), size}, view_space};
+}
+
+int stage() {
+    int bad = 0;
+    const auto check = [&](bool ok, const char* what, double value, double limit) {
+        bad += ok ? 0 : 1;
+        std::printf("plane %-100s %8.3f (limit %g) %s\n", what, value, limit, ok ? "ok" : "WRONG");
+    };
+    const auto same = [](const pe::Quad& a, const pe::Quad& b) { return std::memcmp(&a.pose, &b.pose, sizeof(a.pose)) == 0 && std::memcmp(a.size, b.size, sizeof(a.size)) == 0; };
+    // the head at the origin, and somewhere in the room looking down to the left
+    const pe::Pose left{{0, std::sin(0.4f), 0, std::cos(0.4f)}, {0.4f, 1.6f, -0.7f}}, down{{std::sin(-0.2f), 0, 0, std::cos(-0.2f)}, {}};
+    const pe::Pose heads[]{{}, moved(left, down)};
+    std::vector<Viewer> viewers{};
+
+    for (const double x : {0.0, 0.05, -0.15}) for (const double y : {0.0, 0.05}) for (const double rho : {0.02, 0.1, 0.25, 0.35, 0.5}) {
+        viewers.push_back({x, y, rho});
+    }
+
+    for (const auto& r : RIGS) {
+        std::printf("%s\n", r.name);
+        double rest = 0, rest_moved = 0, pulled = 0, depth = 0, late_map = 0, set = 0, off_set = 0, old_map = 0, old_move = 0;
+        double unmoved = 0;
+
+        for (const auto& v : viewers) for (const auto& head : heads) for (const bool view_space : {false, true}) {
+            const auto quad = ui(r, head, 2.0f, 2.0f, view_space);
+            // auto-convergence off, or on and at rest: the screen plane is where the UI is
+            const auto still = make(r, v, 2.0);
+            const auto a = place(still, quad, head);
+            rest_moved += !same(a.quad, quad);
+            rest = std::max({rest, off(still, a.quad, head, a.map, false), off(still, a.quad, head, a.map, true)});
+
+            // pulled: the same place whether the runtime moves the quad or not
+            for (const double z0 : {1.5, 1.0, 0.61}) {
+                const auto near_ = make(r, v, z0);
+                const auto b = place(near_, quad, head);
+                pulled = std::max({pulled, off(near_, b.quad, head, b.map, false), off(near_, b.quad, head, b.map, true)});
+                depth = std::max(depth, std::abs(b.distance / z0 - 1.0));
+                late_map = std::max(late_map, off(near_, b.quad, head, a.map, true));  // cut with the map of the frame before
+                // the UI left at 2 m and cut for there, as before
+                unmoved = std::max(unmoved, off(near_, quad, head, left_there(near_, quad, head).map, true));
+                // another UI distance and size in UEVR's settings
+                const auto c = place(near_, ui(r, head, 3.0f, 2.4f, view_space), head);
+                set = std::max({set, off(near_, c.quad, head, c.map, false), off(near_, c.quad, head, c.map, true)});
+            }
+
+            const auto d = place(still, ui(r, head, 3.0f, 2.4f, view_space), head);
+            off_set = std::max(off_set, off(still, d.quad, head, d.map, false));
+
+            // a Mopic XR from before 2026-12-28
+            const auto old = make(r, v, 2.0, true);
+            const auto e = place(old, quad, head);
+            old_map = std::max(old_map, off(old, e.quad, head, e.map, false));
+            old_move = std::max(old_move, std::abs((double)e.quad.size[1] / quad.size[1] - 1.0));
+        }
+
+        check(rest_moved == 0, "at rest: quads that are not bit for bit what they were", rest_moved, 0);
+        check(rest < 0.1, "at rest: the cut beside the fighter, UI px", rest, 0.1);
+        check(depth < 5e-4, "pulled to 1.5, 1.0, 0.61 m: the plane's distance off by, share", depth, 5e-4);
+        check(pulled < 0.1, "pulled: the cut beside the fighter, UI px", pulled, 0.1);
+        check(unmoved > 20.0, "pulled, the UI and its cut left at 2 m (before; more than the limit): UI px", unmoved, 20.0);
+        check(late_map < 0.1, "pulled at once, cut with the frame before's map, UI px", late_map, 0.1);
+        check(set < 0.1, "pulled, UI distance 3 m and size 2.4: UI px", set, 0.1);
+        check(off_set < 0.1, "auto-convergence off, UI distance 3 m and size 2.4 (the UI goes to the screen): UI px", off_set, 0.1);
+        check(old_map < 0.1, "an earlier Mopic XR: the cut beside the fighter, UI px", old_map, 0.1);
+        check(old_move < 0.04, "an earlier Mopic XR: the UI nearer than before by, share", old_move, 0.04);
+
+        // the views of the frame before or after, while the plane moves by 1, 5 and 10 %
+        for (const double step : {0.01, 0.05, 0.10}) {
+            const Viewer v{};
+            const auto now = make(r, v, 1.4), other = make(r, v, 1.4 * std::exp(-step));
+            const auto quad = ui(r, {}, 2.0f, 2.0f, false);
+            const auto a = place(other, quad, {});
+            const double parallax = 0.5 * v.rho * v.ipd / r.w * UI_PX;  // one eye, something far away
+            const double follows = off(now, a.quad, {}, a.map, true), stays = off(now, a.quad, {}, a.map, false);
+            char what[128];
+            std::snprintf(what, sizeof(what), "views a frame off, the plane %.0f %% further: UI px (cut only / UI and cut %.1f)", step * 100, stays);
+            check(follows < parallax * step * 1.2 && stays < parallax * step * 1.2, what, follows, parallax * step * 1.2);
+        }
+
+        // no 3D: both eyes at one point; the plane stays the last one, and nothing is off whatever it is
+        for (const float last : {0.0f, 1.2f}) {
+            const Viewer v{0.05, 0.0, 0.0};
+            const auto flat = make(r, v, 1.0);
+            const auto a = place(flat, ui(r, {}, 2.0f, 2.0f, false), {}, last);
+            check(a.distance == last && a.moved == (last != 0.0f), last == 0.0f ? "no 3D, no plane yet: the UI stays" : "no 3D: the last plane", a.distance, last);
+            check(off(flat, a.quad, {}, a.map, true) < 0.1, "no 3D: the cut beside the fighter, UI px", off(flat, a.quad, {}, a.map, true), 0.1);
+        }
+    }
+
+    // views that are not of one screen: nothing is made up
+    pe::Eye eyes[2]{{{}, {-0.9f, 0.8f, 0.8f, -0.9f}}, {{}, {-0.8f, 0.9f, 0.8f, -0.9f}}};
+    eyes[1].pose.p[0] = 0.063f;
+    check(pe::plane_distance(eyes, 0.0f) == 0.0f, "eyes that diverge: no plane", pe::plane_distance(eyes, 0.0f), 0);
+    // the mode is off (any other game or runtime, or another choice in the menu): the quad stays as it is
+    const auto s = make(RIGS[0], {}, 1.0);
+    const auto quad = ui(RIGS[0], {}, 2.0f, 2.0f, false);
+    auto other = quad;
+    pe::place_quad(other, {}, s.eyes, true);
+    check(!pe::mode_on() && same(other, quad), "the mode off: the quad is bit for bit what it was", 0, 0);
+    std::printf("%s\n", bad == 0 ? "REPRO PASS" : "REPRO FAIL");
+    return bad == 0 ? 0 : 1;
+}
+}  // namespace plane
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string{argv[1]} == "cvar") {
         return cvar_stage();
+    }
+
+    if (argc > 1 && std::string{argv[1]} == "plane") {
+        return plane::stage();
     }
 
     const bool menu = argc > 1 && std::string{argv[1]} == "menu";
@@ -1123,7 +1371,7 @@ int main(int argc, char** argv) {
         return img;
     };
 
-    // eye positions for the mapping (the overlay's note): quad 1 m ahead, identity mapping at k = QUAD_FIT_K
+    // eye positions for the mapping (the overlay's note): quad 1 m ahead, identity mapping at the size the runtime draws it
     float right_x = 0.0f;
     bool flat_quad = true;  // stage 29c: false = the overlay submits the UI as a cylinder
     auto note_views = [&] {
@@ -1132,11 +1380,12 @@ int main(int argc, char** argv) {
             return;
         }
 
-        const float qp[3]{0, 0, -1}, qr[4]{0, 0, 0, 1};
-        const float lp[3]{0, 0, 0}, rp[3]{right_x, 0, 0}, rot[4]{0, 0, 0, 1};
-        const float th = std::atan(0.5625f);
-        const float fov[4]{-std::atan(1.0f), std::atan(1.0f), th, -th};
-        pe::note_quad_and_views(qp, qr, 2.0f / pe::QUAD_FIT_K, 1.125f / pe::QUAD_FIT_K, lp, rot, fov, rp, rot, fov);
+        const float tw = std::atan(1.0f), th = std::atan(0.5625f);
+        const float fit = 1.125f / (1.0f + pe::FOV_MARGIN);
+        pe::Eye left{{}, {-tw, tw, th, -th}}, right{left};
+        right.pose.p[0] = right_x;
+        pe::Quad quad{{{0, 0, 0, 1}, {0, 0, -1}}, {2.0f / fit, 1.125f / fit}, false};
+        pe::place_quad(quad, {}, {left, right}, true);
     };
 
     // px: alpha-0 output pixels per eye; zero_nonzero: pixels in hole_zero that are not (0, 0, 0, 0); colour_cut /

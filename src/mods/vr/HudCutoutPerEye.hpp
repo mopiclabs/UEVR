@@ -26,15 +26,20 @@
 // the HUD is whole (as "Hide"). Conditions that make that permanent hide the cut-outs for the session (session_ok()).
 // Every cause has one counter; one log line every 10 s while the mode is on.
 //
-// ASSUMPTION (TEKKEN at its default UI settings): the Mopic XR runtime shows the game's UI quad at
-// QUAD_FIT_K x the size UEVR submits; the mapping uses that factor (the app is not told it).
+// The Mopic XR runtime draws the UI at the screen's depth, wherever the app put it, and that depth moves (auto-convergence).
+// It says neither the depth nor the size it draws the quad at, but both follow from the two eyes' views (place_quad): UEVR
+// puts the quad at that depth itself, so nothing is left for the runtime to move and the cut stays on the fighter.
+//
+// ASSUMPTION: the views are FOV_MARGIN larger than the screen, both sides together, and the runtime fits a quad that spans
+// 1 m at 1 m to the screen's height.
 
+#include <bit>
 #include <cstdint>
 
 #include <d3d12.h>
 
 namespace hud_cutout_per_eye {
-constexpr float QUAD_FIT_K = 0.648f;
+constexpr float FOV_MARGIN = 0.04f;
 
 // Game thread (CVarManager, every 0.5 s): whether the mode is on now. The first time it turns on, the command list hooks
 // it needs are installed (never before: other games and modes pay nothing).
@@ -68,14 +73,39 @@ void on_pso_bound(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso);
 using ExecuteFn = void(WINAPI*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 void execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, ExecuteFn original);
 
-// Overlay (present thread, the UI quad's generation): the quad as submitted and both eyes' views in the quad's space.
-void note_quad_and_views(const float quad_pos[3], const float quad_rot[4], float quad_w, float quad_h,
-    const float left_pos[3], const float left_rot[4], const float left_fov[4],
-    const float right_pos[3], const float right_rot[4], const float right_fov[4]);
+// OpenXR's layouts: XrPosef, and an XrView's pose and field of view (left, right, up, down; radians).
+struct Pose {
+    float q[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    float p[3]{};
+};
+struct Eye {
+    Pose pose{};
+    float fov[4]{};
+};
+struct Quad {
+    Pose pose{};
+    float size[2]{};
+    bool view_space{};  // the pose is relative to the head, else in the space of the head and the eyes
+};
+
+// Overlay (present thread, the UI quad's generation), while mode_on(): moves an eye's quad to the screen plane, along the
+// line from the head and scaled with it, so it looks as large as before. With `note` (the left eye's quad, or the one for
+// both eyes; before the right eye's) the plane is taken from the eyes, and the quad as it goes out noted for the cut. The
+// eyes and the head: those the submitted frame was drawn for.
+void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], bool note);
 
 // The same place when the UI goes out as anything but a flat quad (a cylinder): no mapping, so nothing is cut until the next
-// note_quad_and_views.
+// noted quad.
 void note_no_quad();
+
+// place_quad's parts, without its state (for it and the repro's "plane" test).
+// The distance from the eyes at which their two images meet, which is the screen's; `last` where the eyes give none (both at
+// one point: no 3D). The margin is the same for both eyes and cancels.
+float plane_distance(const Eye (&eyes)[2], float last);
+// Moves the quad to that distance; by less than 0.1 %, or with no distance (0), it stays as it is. False: it stayed.
+bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance);
+// HUD uv -> eye uv for the quad as the runtime draws it, {A_Rx, B_Rx, A_Ry, B_Ry, A_Lx, B_Lx, A_Ly, B_Ly}.
+bool map_quad(const Quad& quad, const Pose& head, const Eye (&eyes)[2], float map[8]);
 
 // Present thread, UEVR's UI copy (UI render target in NPSR|PSR), at every present while mode_on(): renders the two eye copies on UEVR's own list on the
 // game's queue. True: *left / *right are ready (NPSR|PSR) for the UI / UI_RIGHT copies and the frame is submitted as

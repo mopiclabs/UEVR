@@ -1187,33 +1187,29 @@ std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::
     layer.pose.orientation = runtimes::OpenXR::to_openxr(glm::quat_cast(glm_matrix));
     layer.pose.position = runtimes::OpenXR::to_openxr(glm_matrix[3]);
 
-    // VR_GameHUDCharacterCutouts "Cut out for each eye" (HudCutoutPerEye.hpp): the quad as submitted and both eyes'
-    // views in the quad's own space (view-space views for a VIEW quad, stage views otherwise), every frame.
-    if (is_left_eye && hud_cutout_per_eye::mode_on()) {
-        XrView left{XR_TYPE_VIEW}, right{XR_TYPE_VIEW};
-        bool have = false;
+    // VR_GameHUDCharacterCutouts "Cut out for each eye" (HudCutoutPerEye.hpp): the quad goes to the screen plane, and is
+    // noted there for the cut, with the views end_frame submits this frame with (OpenXR::get_submit_state).
+    if (hud_cutout_per_eye::mode_on()) {
+        namespace per_eye = hud_cutout_per_eye;
+        std::vector<XrView> views{};
+        XrSpaceLocation head{};
         {
-            std::scoped_lock _{vr->m_openxr->sync_assignment_mtx};
-            const auto& vs = follows_view ? vr->m_openxr->views : vr->m_openxr->stage_views;
-
-            if (vs.size() >= 2) {
-                left = vs[0];
-                right = vs[1];
-                have = true;
-            }
+            auto& xr = *vr->m_openxr;
+            std::scoped_lock _{xr.sync_assignment_mtx};
+            const auto frame = xr.has_render_frame_count ? xr.internal_render_frame_count : xr.internal_frame_count;
+            views = xr.get_stage_view(frame);
+            head = xr.get_view_space_location(frame);
         }
 
-        if (have) {
-            const auto& p = layer.pose;
-            const float qp[3]{p.position.x, p.position.y, p.position.z};
-            const float qr[4]{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
-            const float lp[3]{left.pose.position.x, left.pose.position.y, left.pose.position.z};
-            const float lr[4]{left.pose.orientation.x, left.pose.orientation.y, left.pose.orientation.z, left.pose.orientation.w};
-            const float lf[4]{left.fov.angleLeft, left.fov.angleRight, left.fov.angleUp, left.fov.angleDown};
-            const float rp[3]{right.pose.position.x, right.pose.position.y, right.pose.position.z};
-            const float rr[4]{right.pose.orientation.x, right.pose.orientation.y, right.pose.orientation.z, right.pose.orientation.w};
-            const float rf[4]{right.fov.angleLeft, right.fov.angleRight, right.fov.angleUp, right.fov.angleDown};
-            hud_cutout_per_eye::note_quad_and_views(qp, qr, layer.size.width, layer.size.height, lp, lr, lf, rp, rr, rf);
+        constexpr auto valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+
+        if (views.size() >= 2 && (head.locationFlags & valid) == valid) {
+            const auto pose = [](const XrPosef& p) { return std::bit_cast<per_eye::Pose>(p); };
+            const auto eye = [&](const XrView& v) { return per_eye::Eye{pose(v.pose), {v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown}}; };
+            per_eye::Quad quad{pose(layer.pose), {layer.size.width, layer.size.height}, follows_view};
+            per_eye::place_quad(quad, pose(head.pose), {eye(views[0]), eye(views[1])}, is_left_eye);
+            layer.pose = std::bit_cast<XrPosef>(quad.pose);
+            layer.size = {quad.size[0], quad.size[1]};
         }
     }
 
