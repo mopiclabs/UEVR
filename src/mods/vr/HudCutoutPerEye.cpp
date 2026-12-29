@@ -423,6 +423,7 @@ std::mutex g_map_mutex{};
 float g_map[8]{};  // {A_Rx, B_Rx, A_Ry, B_Ry, A_Lx, B_Lx, A_Ly, B_Ly}
 bool g_map_ok{};
 float g_plane{};       // the screen plane's distance from the eyes (0: not known yet)
+bool g_plane_exact{};  // the views gave a quad's own distance once: the runtime is later than Mopic XR 0.1.7 (to_plane)
 float g_plane_move{1.0f};  // the last quad's distance over the one it came with, for the log
 
 void quat_mul(const float a[4], const float b[4], float out[4]) {
@@ -1975,7 +1976,7 @@ float plane_distance(const Eye (&eyes)[2], float last) {
     return apart[0] > 1e-3f && shift > 0.0f && std::isfinite(distance) ? distance : last;
 }
 
-bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance) {
+bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance, bool& exact) {
     if (!(distance > 0.0f)) {
         return false;
     }
@@ -2002,7 +2003,18 @@ bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance
 
     const auto move = (distance + eye_depth) / quad_depth;
 
-    if (quad_depth < 0.05f || !(move > 0.0f) || !(std::abs(move - 1.0f) >= 1e-3f)) {
+    if (quad_depth < 0.05f || !(move > 0.0f)) {
+        return false;
+    }
+
+    // on_plane(FOV_MARGIN) is only for Mopic XR up to 0.1.7 and can go, with `exact`, once those are no longer in use. They
+    // scale each side's tangent by the margin, so their screen looks nearer than it is by just that (1 / 1.04). They draw the
+    // quad where it is put and never move the screen: a quad on the screen stays there. A later Mopic XR answers the screen
+    // itself, at the latest while it is at rest: from then on 1 / 1.04 is a distance like any other.
+    const auto on_plane = [move](float margin) { return std::abs(move * (1.0f + margin) - 1.0f) < 1e-3f; };
+    exact = exact || on_plane(0.0f);
+
+    if (on_plane(0.0f) || (!exact && on_plane(FOV_MARGIN))) {
         return false;
     }
 
@@ -2048,7 +2060,7 @@ void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], bool note) {
     }
 
     const auto height = quad.size[1];
-    to_plane(quad, head, eyes, g_plane);
+    to_plane(quad, head, eyes, g_plane, g_plane_exact);
 
     if (note) {
         float map[8]{};

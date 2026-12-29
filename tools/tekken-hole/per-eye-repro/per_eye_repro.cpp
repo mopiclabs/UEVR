@@ -67,7 +67,7 @@
 // "plane" (run on its own, no D3D): the UI quad on the screen plane, against a model of how the Mopic XR runtime answers the
 //    views and draws a quad, on three screens, viewers beside the middle and five strengths: at rest the quad is bit for bit
 //    what it was; pulled, and with the UI moved or resized in the settings, the cut stays on the fighter whether the runtime
-//    moves the quad or not; views of another frame; no 3D; the runtime from before 2026-12-28; the mode off
+//    moves the quad or not; views of another frame; no 3D; Mopic XR up to 0.1.7; the mode off
 // Pass: no debug-layer warning / error, device not removed, every check holds.
 #define NOMINMAX
 #include <cmath>
@@ -410,7 +410,7 @@ Scene make(const Rig& r, const Viewer& v, double z0, bool scaled_margin = false)
         double t[4]{(-r.w * a / 2 - x) / z0, (r.w * a / 2 - x) / z0, (r.h * a / 2 - y) / z0, (-r.h * a / 2 - y) / z0};
         const double mx = MARGIN / 2 * (t[1] - t[0]), my = MARGIN / 2 * (t[2] - t[3]);
 
-        if (scaled_margin) {  // Mopic XR before 2026-12-28: each side's tangent
+        if (scaled_margin) {  // Mopic XR up to 0.1.7: each side's tangent
             for (auto& i : t) { i *= 1.0 + MARGIN; }
         } else {
             t[0] -= mx; t[1] += mx; t[2] += my; t[3] -= my;
@@ -481,7 +481,7 @@ struct Placed {
     pe::Quad quad{};
     float distance{};
     float map[8]{};
-    bool moved{}, mapped{};
+    bool moved{}, mapped{}, exact{};
 };
 
 pe::Eye in_room(const pe::Pose& head, pe::Eye eye) {
@@ -489,11 +489,12 @@ pe::Eye in_room(const pe::Pose& head, pe::Eye eye) {
     return eye;
 }
 
-Placed place(const Scene& s, pe::Quad quad, const pe::Pose& head, float last = 0.0f) {
+Placed place(const Scene& s, pe::Quad quad, const pe::Pose& head, float last = 0.0f, bool exact = false) {
     const pe::Eye eyes[2]{in_room(head, s.eyes[0]), in_room(head, s.eyes[1])};
     Placed out{quad};
     out.distance = pe::plane_distance(eyes, last);
-    out.moved = pe::to_plane(out.quad, head, eyes, out.distance);
+    out.exact = exact;
+    out.moved = pe::to_plane(out.quad, head, eyes, out.distance, out.exact);
     out.mapped = pe::map_quad(out.quad, head, eyes, out.map);
     return out;
 }
@@ -530,7 +531,7 @@ int stage() {
 
     for (const auto& r : RIGS) {
         std::printf("%s\n", r.name);
-        double rest = 0, rest_moved = 0, pulled = 0, depth = 0, late_map = 0, set = 0, off_set = 0, old_map = 0, old_move = 0;
+        double rest = 0, rest_moved = 0, pulled = 0, depth = 0, late_map = 0, set = 0, off_set = 0, old_map = 0, old_moved = 0, old_set = 0, passing = 0, told = 0;
         double unmoved = 0;
 
         for (const auto& v : viewers) for (const auto& head : heads) for (const bool view_space : {false, true}) {
@@ -539,6 +540,7 @@ int stage() {
             const auto still = make(r, v, 2.0);
             const auto a = place(still, quad, head);
             rest_moved += !same(a.quad, quad);
+            told += !a.exact;
             rest = std::max({rest, off(still, a.quad, head, a.map, false), off(still, a.quad, head, a.map, true)});
 
             // pulled: the same place whether the runtime moves the quad or not
@@ -558,11 +560,19 @@ int stage() {
             const auto d = place(still, ui(r, head, 3.0f, 2.4f, view_space), head);
             off_set = std::max(off_set, off(still, d.quad, head, d.map, false));
 
-            // a Mopic XR from before 2026-12-28
+            // Mopic XR up to 0.1.7: it draws the UI where it is put, and its screen stays at 2 m
             const auto old = make(r, v, 2.0, true);
             const auto e = place(old, quad, head);
             old_map = std::max(old_map, off(old, e.quad, head, e.map, false));
-            old_move = std::max(old_move, std::abs((double)e.quad.size[1] / quad.size[1] - 1.0));
+            old_moved += !same(e.quad, quad) || e.exact;
+            const auto g = place(old, ui(r, head, 3.0f, 2.4f, view_space), head);
+            old_map = std::max(old_map, off(old, g.quad, head, g.map, false));
+            old_set = std::max(old_set, std::abs((double)g.quad.size[1] / 2.4 * 3.0 / 2.0 - 1.0));
+
+            // a pull that passes the distance Mopic XR 0.1.7 answers at rest
+            const auto by = make(r, v, 2.0 / (1.0 + MARGIN));
+            const auto h = place(by, quad, head, 0.0f, a.exact);
+            passing = std::max({passing, off(by, h.quad, head, h.map, false), off(by, h.quad, head, h.map, true)});
         }
 
         check(rest_moved == 0, "at rest: quads that are not bit for bit what they were", rest_moved, 0);
@@ -573,8 +583,11 @@ int stage() {
         check(late_map < 0.1, "pulled at once, cut with the frame before's map, UI px", late_map, 0.1);
         check(set < 0.1, "pulled, UI distance 3 m and size 2.4: UI px", set, 0.1);
         check(off_set < 0.1, "auto-convergence off, UI distance 3 m and size 2.4 (the UI goes to the screen): UI px", off_set, 0.1);
-        check(old_map < 0.1, "an earlier Mopic XR: the cut beside the fighter, UI px", old_map, 0.1);
-        check(old_move < 0.04, "an earlier Mopic XR: the UI nearer than before by, share", old_move, 0.04);
+        check(old_map < 0.1, "Mopic XR 0.1.7: the cut beside the fighter, UI px", old_map, 0.1);
+        check(told == 0, "at rest: the views not known as the screen's own", told, 0);
+        check(old_moved == 0, "Mopic XR 0.1.7: quads that are not bit for bit what they were", old_moved, 0);
+        check(old_set < 0.04, "Mopic XR 0.1.7, UI distance 3 m and size 2.4: the UI in front of the screen by, share", old_set, 0.04);
+        check(passing < 0.1, "pulled to 1.923 m, where Mopic XR 0.1.7's screen looks to be: UI px", passing, 0.1);
 
         // the views of the frame before or after, while the plane moves by 1, 5 and 10 %
         for (const double step : {0.01, 0.05, 0.10}) {

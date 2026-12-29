@@ -110,8 +110,10 @@ void note_no_quad();
 // The distance from the eyes at which their two images meet, which is the screen's; `last` where the eyes give none (both at
 // one point: no 3D). The margin is the same for both eyes and cancels.
 float plane_distance(const Eye (&eyes)[2], float last);
-// Moves the quad to that distance; by less than 0.1 %, or with no distance (0), it stays as it is. False: it stayed.
-bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance);
+// Moves the quad to that distance; by less than 0.1 %, or with no distance (0), it stays as it is, and `exact` is set when it
+// stands there. Until then a quad 1 + FOV_MARGIN times as far stays too: on Mopic XR up to 0.1.7 that is the screen. False: it
+// stayed.
+bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance, bool& exact);
 // HUD uv -> eye uv for the quad as the runtime draws it, {A_Rx, B_Rx, A_Ry, B_Ry, A_Lx, B_Lx, A_Ly, B_Ly}.
 bool map_quad(const Quad& quad, const Pose& head, const Eye (&eyes)[2], float map[8]);
 
