@@ -1187,31 +1187,8 @@ std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::
     layer.pose.orientation = runtimes::OpenXR::to_openxr(glm::quat_cast(glm_matrix));
     layer.pose.position = runtimes::OpenXR::to_openxr(glm_matrix[3]);
 
-    // VR_GameHUDCharacterCutouts "Cut out for each eye" (HudCutoutPerEye.hpp): the quad goes to the screen plane, and is
-    // noted there for the cut, with the views end_frame submits this frame with (OpenXR::get_submit_state).
-    if (hud_cutout_per_eye::mode_on()) {
-        namespace per_eye = hud_cutout_per_eye;
-        std::vector<XrView> views{};
-        XrSpaceLocation head{};
-        {
-            auto& xr = *vr->m_openxr;
-            std::scoped_lock _{xr.sync_assignment_mtx};
-            const auto frame = xr.has_render_frame_count ? xr.internal_render_frame_count : xr.internal_frame_count;
-            views = xr.get_stage_view(frame);
-            head = xr.get_view_space_location(frame);
-        }
-
-        constexpr auto valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-
-        if (views.size() >= 2 && (head.locationFlags & valid) == valid) {
-            const auto pose = [](const XrPosef& p) { return std::bit_cast<per_eye::Pose>(p); };
-            const auto eye = [&](const XrView& v) { return per_eye::Eye{pose(v.pose), {v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown}}; };
-            per_eye::Quad quad{pose(layer.pose), {layer.size.width, layer.size.height}, follows_view};
-            per_eye::place_quad(quad, pose(head.pose), {eye(views[0]), eye(views[1])}, is_left_eye);
-            layer.pose = std::bit_cast<XrPosef>(quad.pose);
-            layer.size = {quad.size[0], quad.size[1]};
-        }
-    }
+    // VR_GameHUDCharacterCutouts "Cut out for each eye"
+    hud_cutout_per_eye::place_layer(*vr->m_openxr, layer, follows_view, is_left_eye);
 
     vr->record_ui_layer_pose_sample(
         pose_basis,

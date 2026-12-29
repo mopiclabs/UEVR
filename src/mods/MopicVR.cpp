@@ -1,8 +1,10 @@
-// Mopic: Present-path code of class VR that UEVR upstream does not have, moved out of VR::on_present and
-// VR::on_post_present so a joeyhodge release that rewrites those meets one call line in each (MOPIC.md, "Updating to
+// Mopic: Present-path code that UEVR upstream does not have, moved out of VR::on_present, VR::on_post_present and
+// OverlayComponent::OpenXR::generate_slate_quad so a joeyhodge release that rewrites those meets one call line in each (MOPIC.md, "Updating to
 // a new joeyhodge release").
 
+#include <bit>
 #include <chrono>
+#include <vector>
 
 #include <windows.h>
 
@@ -11,6 +13,7 @@
 #include "Framework.hpp"
 #include "utility/Logging.hpp"
 #include "VR.hpp"
+#include "vr/HudCutoutPerEye.hpp"
 
 bool VR::handle_session_ended_for_exit(VRRuntime* runtime) {
     // The session was destroyed because the game's window was gone and it had stopped presenting
@@ -50,4 +53,33 @@ void VR::begin_duplicate_present_check() {
         m_last_advanced_frame_count = m_frame_count;
         m_last_engine_frame_advance = std::chrono::steady_clock::now();
     }
+}
+
+// The views are the ones end_frame submits this frame with (OpenXR::get_submit_state).
+void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, bool note) {
+    if (!mode_on()) {
+        return;
+    }
+
+    std::vector<XrView> views{};
+    XrSpaceLocation head{};
+    {
+        std::scoped_lock _{xr.sync_assignment_mtx};
+        const auto frame = xr.has_render_frame_count ? xr.internal_render_frame_count : xr.internal_frame_count;
+        views = xr.get_stage_view(frame);
+        head = xr.get_view_space_location(frame);
+    }
+
+    constexpr auto valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+
+    if (views.size() < 2 || (head.locationFlags & valid) != valid) {
+        return;
+    }
+
+    const auto pose = [](const XrPosef& p) { return std::bit_cast<Pose>(p); };
+    const auto eye = [&](const XrView& v) { return Eye{pose(v.pose), {v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown}}; };
+    Quad quad{pose(layer.pose), {layer.size.width, layer.size.height}, view_space};
+    place_quad(quad, pose(head.pose), {eye(views[0]), eye(views[1])}, note);
+    layer.pose = std::bit_cast<XrPosef>(quad.pose);
+    layer.size = {quad.size[0], quad.size[1]};
 }

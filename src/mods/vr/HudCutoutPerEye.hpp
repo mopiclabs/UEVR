@@ -28,15 +28,20 @@
 //
 // The Mopic XR runtime draws the UI at the screen's depth, wherever the app put it, and that depth moves (auto-convergence).
 // It says neither the depth nor the size it draws the quad at, but both follow from the two eyes' views (place_quad): UEVR
-// puts the quad at that depth itself, so nothing is left for the runtime to move and the cut stays on the fighter.
+// puts the quad at that depth itself, so nothing is left for the runtime to move and the cut stays on the fighter. How
+// another runtime shows a quad is not known, so there the mode is "Hide".
 //
 // ASSUMPTION: the views are FOV_MARGIN larger than the screen, both sides together, and the runtime fits a quad that spans
 // 1 m at 1 m to the screen's height.
 
-#include <bit>
 #include <cstdint>
 
 #include <d3d12.h>
+
+struct XrCompositionLayerQuad;
+namespace runtimes {
+struct OpenXR;
+}
 
 namespace hud_cutout_per_eye {
 constexpr float FOV_MARGIN = 0.04f;
@@ -93,6 +98,9 @@ struct Quad {
 // both eyes; before the right eye's) the plane is taken from the eyes, and the quad as it goes out noted for the cut. The
 // eyes and the head: those the submitted frame was drawn for.
 void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], bool note);
+// place_quad for the UI layer as it is about to be submitted, with the views and the head of the frame it goes out with.
+// Nothing while the mode is off. In mods/MopicVR.cpp: this file's own code stays free of OpenXR (the repro builds it alone).
+void place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, bool note);
 
 // The same place when the UI goes out as anything but a flat quad (a cylinder): no mapping, so nothing is cut until the next
 // noted quad.

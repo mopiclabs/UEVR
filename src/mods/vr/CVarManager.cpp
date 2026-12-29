@@ -1202,9 +1202,8 @@ void CVarManager::enforce_native_stereo_fix_cvars() {
 // alone, turns the game's own cut off by clearing the stencil its marked HUD draws read while their command list runs (put
 // back behind it) and cuts each eye's UI copy with that eye's stencil; it holds the variable at 0 ("Hide") until one of the
 // game's cut-out pixel shaders is recognised, and for the rest of the session once anything it relies on is missing or fails (one log line per cause). It works in a
-// Mopic XR session only: the mapping needs the place and size the runtime shows the UI quad at, so on any other runtime
-// it is "Hide". Nothing runs outside TEKKEN 8's process: the variable is its own, and looking up one that a game does not have
-// walks its whole console variable table.
+// Mopic XR session only (HudCutoutPerEye.hpp). Nothing runs outside TEKKEN 8's process: the variable is its own, and
+// looking up one that a game does not have walks its whole console variable table.
 void CVarManager::enforce_game_hud_character_cutouts(sdk::UGameEngine* engine) {
     const auto now = std::chrono::steady_clock::now();
 
