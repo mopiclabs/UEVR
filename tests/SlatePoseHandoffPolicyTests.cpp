@@ -114,7 +114,7 @@ static void test_ui_provider_retry() {
     using Times = std::vector<int>;
 
     provider::State never{};
-    expect(ui_draws(never, 0, 120000, true) == Times{3000, 10000, 30000, -2}, "no provider: 3, 10 and 30 s, then give up");
+    expect(ui_draws(never, 0, 120000, true) == Times{8000, 20000, 40000, -2}, "no provider: 8, 20 and 40 s, then give up");
     expect(ui_draws(never, 120000, 240000, true, true).empty(), "nothing after giving up");
 
     provider::State at_once{};
@@ -122,23 +122,26 @@ static void test_ui_provider_retry() {
         "a UI that is found at once never asks, not even if its texture goes away later");
 
     provider::State by_itself{};
-    expect(ui_draws(by_itself, 0, 2900, true).empty() && ui_draws(by_itself, 2900, 120000, true, true).empty(),
-        "found within 3 s: no request and no line");
+    expect(ui_draws(by_itself, 0, 7900, true).empty() && ui_draws(by_itself, 7900, 120000, true, true).empty(),
+        "found within 8 s: no request and no line");
 
     provider::State second{};
-    expect(ui_draws(second, 0, 10500, true) == Times{3000, 10000}, "two requests by 10.5 s");
-    expect(ui_draws(second, 10500, 120000, true, true) == Times{-1}, "found after the second: said once, no third request");
+    expect(ui_draws(second, 0, 20500, true) == Times{8000, 20000}, "two requests by 20.5 s");
+    expect(ui_draws(second, 20500, 120000, true, true) == Times{-1}, "found after the second: said once, no third request");
 
     provider::State not_wanted{};
     expect(ui_draws(not_wanted, 0, 60000, false).empty(), "VR off, 2D, no scene yet: no request");
-    expect(ui_draws(not_wanted, 60000, 64000, true) == Times{63000}, "the wait starts when it is wanted");
-    expect(ui_draws(not_wanted, 64000, 80000, false).empty(), "wanted no more: no request");
-    expect(ui_draws(not_wanted, 80000, 90000, true) == Times{87000}, "the second wait starts over; the first request still counts");
+    expect(ui_draws(not_wanted, 60000, 69000, true) == Times{68000}, "the wait starts when it is wanted");
+    expect(ui_draws(not_wanted, 69000, 80000, false).empty(), "wanted no more: no request");
+    expect(ui_draws(not_wanted, 80000, 93000, true) == Times{92000}, "the second wait starts over; the first request still counts");
 
+    // Loads: no UI draw for seconds at a time.
     provider::State loading{};
-    expect(ui_draws(loading, 0, 1000, true).empty(), "first draws");
-    expect(ui_draws(loading, 50000, 56990, true) == Times{50000}, "no draw for 49 s: one request, not all three at once");
-    expect(ui_draws(loading, 56990, 57010, true) == Times{57000}, "the next one 7 s later");
+    int ms = 0;
+    for (; ms < 21000; ms += 3000) {
+        expect(ui_draws(loading, ms, ms + 1000, true).empty(), "1 s drawn, 2 s not: 7 s drawn after 21 s, no request yet");
+    }
+    expect(ui_draws(loading, ms, ms + 1000, true) == Times{ms + 370}, "a gap counts as 0.1 s");
 }
 
 static void test_ui_provider_engines() {

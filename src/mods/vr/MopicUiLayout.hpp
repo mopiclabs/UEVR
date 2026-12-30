@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -32,11 +33,13 @@ namespace uevr::ui_provider {
 
 using Clock = std::chrono::steady_clock;
 
-// 3, 10 and 30 s after the first UI draw without a provider: the start movies may still run at the first ones. The last
-// entry is the wait before giving up.
+// Requests after 8, 20 and 40 s of drawn UI without a provider; the last entry is the wait before giving up. Only time in
+// which the UI is drawn counts: a game that gets its provider by itself once its start movies and loads are over (Stellar
+// Blade: up to 17 s, of which at most 7 s drawn) is not asked, while a window that never gets one draws all along.
 inline constexpr std::array<std::chrono::seconds, 4> waits{
-    std::chrono::seconds{3}, std::chrono::seconds{7}, std::chrono::seconds{20}, std::chrono::seconds{10}};
+    std::chrono::seconds{8}, std::chrono::seconds{12}, std::chrono::seconds{20}, std::chrono::seconds{10}};
 inline constexpr size_t max_requests = waits.size() - 1;
+inline constexpr std::chrono::milliseconds max_draw_interval{100}; // a longer gap between two UI draws counts as this much
 
 enum class Step {
     None,
@@ -46,7 +49,8 @@ enum class Step {
 };
 
 struct State {
-    std::optional<Clock::time_point> due{}; // end of the current wait; empty while nothing is wanted
+    std::optional<Clock::time_point> last{}; // the last UI draw that counted; empty while nothing is wanted
+    Clock::duration drawn{};                 // in the current wait
     size_t requests{0};
     bool done{false}; // the texture was there once, or given up
 };
@@ -65,16 +69,18 @@ inline Step on_ui_draw(State& state, bool wanted, bool found, Clock::time_point 
     }
 
     if (!wanted) {
-        state.due.reset();
+        state.last.reset();
+        state.drawn = {};
         return Step::None;
     }
 
-    if (!state.due) {
-        state.due = now + waits[state.requests];
-        return Step::None;
+    if (state.last) {
+        state.drawn += std::min<Clock::duration>(now - *state.last, max_draw_interval);
     }
 
-    if (now < *state.due) {
+    state.last = now;
+
+    if (state.drawn < waits[state.requests]) {
         return Step::None;
     }
 
@@ -83,8 +89,8 @@ inline Step on_ui_draw(State& state, bool wanted, bool found, Clock::time_point 
         return Step::GiveUp;
     }
 
-    // From now, not from the due time: draws that stopped for a while (a load) must not bring the requests together.
-    state.due = now + waits[++state.requests];
+    state.drawn = {};
+    ++state.requests;
     return Step::Request;
 }
 
