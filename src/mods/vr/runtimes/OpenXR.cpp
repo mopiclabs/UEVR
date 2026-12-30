@@ -29,7 +29,6 @@
 #include "../NativeOpenXRArrayPolicy.hpp"
 #include "../SteamFrameBindings.hpp"
 #include "../PerfLogXr.hpp"
-#include "../MopicInputIdle.hpp"
 #include "../DispatchMovie.hpp"
 #include "../DispatchMovieOpenXR.hpp"
 
@@ -2390,18 +2389,7 @@ VRRuntime::Error OpenXR::update_input() {
 
     refresh_frame_controller_types();
 
-    if (uevr::input_idle::has_no_controller(*this)) {
-        if (!this->input_idle_since.has_value()) {
-            this->input_idle_since = input_now;
-        } else if (input_now - *this->input_idle_since > std::chrono::seconds{2}) {
-            SPDLOG_INFO_ONCE("[VR] No controller interaction profile for 2 s: syncing OpenXR input every 250 ms until one appears");
-            this->input_hands_idle = true;
-        }
-        this->last_idle_input_sync = input_now;
-    } else {
-        this->input_idle_since.reset();
-        this->input_hands_idle = false;
-    }
+    uevr::input_idle::after_sync(*this, input_now);
 
     const auto current_interaction_profile = this->get_current_interaction_profile();
 

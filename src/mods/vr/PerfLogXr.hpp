@@ -12,6 +12,7 @@
 
 #include "PerfLog.hpp"
 #include "UiQuadPerEye.hpp"
+#include "MopicInputIdle.hpp" // here so that OpenXR.cpp needs no include line of its own
 
 namespace uevr::perf {
 
