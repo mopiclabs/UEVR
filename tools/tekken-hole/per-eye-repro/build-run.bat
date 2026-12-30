@@ -4,11 +4,13 @@ rem then once without the debug layer, as another game's process, stage 28 and a
 set NoDefaultCurrentDirectoryInExePath=
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
 set SRC=%~dp0
+rem the OpenXR headers: from a configured UEVR build folder
+if "%OPENXR_INCLUDE%"=="" set OPENXR_INCLUDE=%SRC%..\..\..\build\_deps\openxr-src\include
 set OUT=%~1
 if "%OUT%"=="" set OUT=%SRC%out
 if not exist "%OUT%" mkdir "%OUT%"
 cd /d "%OUT%"
-cl /nologo /utf-8 /EHsc /O2 /std:c++20 /W3 /DHUD_CUTOUT_ANY_PROCESS /I "%SRC%stub" /I "%SRC%..\..\..\dependencies\submodules\spdlog\include" ^
+cl /nologo /utf-8 /EHsc /O2 /std:c++20 /W3 /DHUD_CUTOUT_ANY_PROCESS /I "%SRC%stub" /I "%OPENXR_INCLUDE%" /I "%SRC%..\..\..\dependencies\submodules\spdlog\include" ^
    /Fe:per-eye-repro.exe "%SRC%per_eye_repro.cpp" "%SRC%..\..\..\src\mods\vr\HudCutoutPerEye.cpp" || exit /b 3
 rem stage 13's test shaders (dxc from the Windows SDK, on PATH after vcvars64)
 dxc -T vs_6_0 -E slate_vs "%SRC%reflect_test.hlsl" -Fo reflect-vs.cso >nul || exit /b 3

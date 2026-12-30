@@ -31,7 +31,7 @@
 // puts the quad at that depth itself, so nothing is left for the runtime to move and the cut stays on the fighter. How
 // another runtime shows a quad is not known, so there the mode is "Hide".
 //
-// UEVR's UI distance stays in force (in TEKKEN 8, with every choice of the setting): the HUD stands at the screen's distance x
+// UEVR's UI distance stays in force (in every game, whatever the cut-outs are set to): the UI stands at the screen's distance x
 // UI distance / default, so at the default it is on the screen, and at any other as far from it as with a screen that does
 // not move. The runtime would bring such a quad to the screen, so it goes out as two, one for each eye: each is scaled about
 // its eye until it stands on the screen. That eye sees the same picture, and the runtime has nothing to move.
@@ -110,11 +110,11 @@ struct Quad {
 // itself (to_plane_for_eye). The eyes and the head: those the submitted frame was drawn for.
 void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], int eye, float share);
 // place_quad for the UI layer as it is about to be submitted, with the views and the head of the frame it goes out with.
-// Nothing while the mode is off and the UI distance is the default, nor outside a Mopic XR session of TEKKEN 8.
+// Nothing while the mode is off and the UI distance is the default, nor outside a Mopic XR session. With another UI distance a
+// quad for both eyes is also placed for each eye, for the exchange at the submission (UiQuadPerEye.hpp).
 // In mods/MopicVR.cpp, as add_quads: this file's own code stays free of OpenXR (the repro builds it alone).
 void place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, float share);
-// The frame's UI as a quad for each eye, added to the layers: its two cut copies, or the one copy twice while the UI distance
-// is not the default (known from the last place_layer). False: nothing added, the UI goes out as one quad.
+// The frame's UI as a quad for each eye, its two cut copies, added to the layers. False: not cut, nothing added.
 bool add_quads(std::vector<XrCompositionLayerBaseHeader*>& layers, bool right_acquired, const vrmod::UILayerPoseBasis* pose_basis);
 
 // The same place when the UI goes out as anything but a flat quad (a cylinder): no mapping, so nothing is cut until the next

@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <chrono>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -14,6 +15,7 @@
 #include "utility/Logging.hpp"
 #include "VR.hpp"
 #include "vr/HudCutoutPerEye.hpp"
+#include "vr/UiQuadPerEye.hpp"
 
 bool VR::handle_session_ended_for_exit(VRRuntime* runtime) {
     // The session was destroyed because the game's window was gone and it had stopped presenting
@@ -55,16 +57,13 @@ void VR::begin_duplicate_present_check() {
     }
 }
 
-namespace {
-// The last UI layer placed had a UI distance other than the default (present thread).
-bool s_own_distance{};
-}
-
 // The views are the ones end_frame submits this frame with (OpenXR::get_submit_state).
 void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, float share) {
-    s_own_distance = share != 1.0f && xr.is_mopic_display && in_game();
+    auto& ui = ui_quad_per_eye::g_ui;
+    ui.shared = nullptr;
+    const auto own_distance = share != 1.0f && xr.is_mopic_display;
 
-    if (!mode_on() && !s_own_distance) {
+    if (!mode_on() && !own_distance) {
         return;
     }
 
@@ -85,18 +84,40 @@ void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQua
 
     const auto pose = [](const XrPosef& p) { return std::bit_cast<Pose>(p); };
     const auto eye = [&](const XrView& v) { return Eye{pose(v.pose), {v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown}}; };
-    Quad quad{pose(layer.pose), {layer.size.width, layer.size.height}, view_space};
-    const auto seen_by = layer.eyeVisibility == XR_EYE_VISIBILITY_LEFT ? 0 : layer.eyeVisibility == XR_EYE_VISIBILITY_RIGHT ? 1 : -1;
-    place_quad(quad, pose(head.pose), {eye(views[0]), eye(views[1])}, seen_by, share);
-    layer.pose = std::bit_cast<XrPosef>(quad.pose);
-    layer.size = {quad.size[0], quad.size[1]};
+    const auto place = [&, made = Quad{pose(layer.pose), {layer.size.width, layer.size.height}, view_space}](int seen_by, XrPosef& at, XrExtent2Df& size) {
+        auto quad = made;
+        place_quad(quad, pose(head.pose), {eye(views[0]), eye(views[1])}, seen_by, share);
+        at = std::bit_cast<XrPosef>(quad.pose);
+        size = {quad.size[0], quad.size[1]};
+    };
+
+    if (layer.eyeVisibility != XR_EYE_VISIBILITY_BOTH) {
+        place(layer.eyeVisibility == XR_EYE_VISIBILITY_LEFT ? 0 : 1, layer.pose, layer.size);
+        return;
+    }
+
+    if (own_distance) {
+        place(0, ui.pose[0], ui.size[0]);
+        place(1, ui.pose[1], ui.size[1]);
+    }
+
+    place(-1, layer.pose, layer.size);
+
+    // the same size: no plane is known yet, or the distance is none (0), and nothing moved
+    if (own_distance && ui.size[0].height != layer.size.height) {
+        ui.shared = &layer;
+        static float logged{};
+
+        if (std::exchange(logged, share) != share) {
+            spdlog::info("[VR] UI distance x{:.3f} the default: the UI goes out as a quad for each eye", share);
+        }
+    }
 }
 
 bool hud_cutout_per_eye::add_quads(std::vector<XrCompositionLayerBaseHeader*>& layers, bool right_acquired, const vrmod::UILayerPoseBasis* pose_basis) {
     using Image = runtimes::OpenXR::SwapchainIndex;
-    const auto cut = frame();
 
-    if (cut ? !right_acquired : !s_own_distance) {
+    if (!frame() || !right_acquired) {
         return false;
     }
 
@@ -108,6 +129,6 @@ bool hud_cutout_per_eye::add_quads(std::vector<XrCompositionLayerBaseHeader*>& l
     };
 
     add(Image::UI, XR_EYE_VISIBILITY_LEFT);
-    add(cut ? Image::UI_RIGHT : Image::UI, XR_EYE_VISIBILITY_RIGHT);
+    add(Image::UI_RIGHT, XR_EYE_VISIBILITY_RIGHT);
     return true;
 }

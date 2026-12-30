@@ -67,7 +67,8 @@
 // "plane" (run on its own, no D3D): the UI quad on the screen plane, against a model of how the Mopic XR runtime answers the
 //    views and draws a quad, on three screens, viewers beside the middle and five strengths: at rest the quad is bit for bit
 //    what it was; pulled, and with the UI moved or resized in the settings, the cut stays on the fighter whether the runtime
-//    moves the quad or not; views of another frame; no 3D; Mopic XR up to 0.1.7; the mode off
+//    moves the quad or not; views of another frame; no 3D; Mopic XR up to 0.1.7; the mode off; and the frame's layers with that
+//    quad exchanged for one for each eye at the submission
 // Pass: no debug-layer warning / error, device not removed, every check holds.
 #define NOMINMAX
 #include <cmath>
@@ -91,6 +92,7 @@
 #include "../../../src/mods/vr/HudCutoutSlateScan.cpp"
 #include "../../../src/mods/vr/HudCutoutCVar.hpp"
 #include "../../../src/mods/vr/HudCutoutPerEye.hpp"
+#include "../../../src/mods/vr/UiQuadPerEye.hpp"
 #include "Framework.hpp"
 
 #pragma comment(lib, "d3d12.lib")
@@ -710,6 +712,50 @@ int stage() {
     check(same(single, both.quad), "the mode off, UI distance 3 m, one quad for both eyes", 0, 0);
     const double mm = apart(RIGS[0], make(RIGS[0], {}, 1.0), both.own, {}, Runtime::screen), far_mm = 0.35 * 63.0 / (std::tan(30.0 * 3.14159265358979323846 / 180.0) / (RIGS[0].w / 2 / RIGS[0].d));
     check(std::abs(mm - far_mm / 3.0) < 0.01, "UI distance 3 m, pulled to 1 m: a third as far behind the screen as something far away, mm", mm, far_mm / 3.0);
+
+    // the exchange in the frame's layers: the scene, the UI for both eyes, UEVR's own menu
+    ui_quad_per_eye::Exchange ex{};
+    XrCompositionLayerProjection scene{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerQuad shared{XR_TYPE_COMPOSITION_LAYER_QUAD}, menu{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    shared.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    shared.subImage.imageRect.extent = {3840, 2160};
+    const auto layer = [](const auto& l) { return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&l); };
+    const XrCompositionLayerBaseHeader* const all[]{layer(scene), layer(shared), layer(menu)};
+    const XrCompositionLayerBaseHeader* const no_ui[]{layer(scene), layer(menu)};
+    XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+    info.displayTime = 7;
+    info.layerCount = 3;
+    info.layers = all;
+    check(ex.apply(&info) == &info, "the layers, the default UI distance: the frame itself", 0, 0);
+
+    ex.shared = &shared;
+    for (int i = 0; i < 2; ++i) {
+        ex.pose[i] = {{0, 0, 0, 1}, {(float)i, 0, -1}};
+        ex.size[i] = {1.0f + i, 1.0f};
+    }
+
+    for (int again = 0; again < 2; ++again) {  // the frame is submitted once more when the runtime refuses its scene
+        const auto* out = ex.apply(&info);
+        bool ok = out != &info && out->displayTime == 7 && out->layerCount == 4 && out->layers[0] == all[0] && out->layers[3] == all[2];
+
+        for (int i = 0; ok && i < 2; ++i) {
+            auto want = shared;
+            want.eyeVisibility = i == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+            want.pose = ex.pose[i];
+            want.size = ex.size[i];
+            ok = std::memcmp(out->layers[1 + i], &want, sizeof(want)) == 0;
+        }
+
+        check(ok && info.layerCount == 3 && info.layers == all, "the layers, another UI distance: a quad for each eye in the place of the one", again, 0);
+    }
+
+    info.layerCount = 2;
+    info.layers = no_ui;
+    check(ex.apply(&info) == &info, "the layers without the UI quad (a cylinder, the UI off): the frame itself", 0, 0);
+    info.layerCount = 0;
+    info.layers = nullptr;
+    check(ex.apply(&info) == &info, "no layers: the frame itself", 0, 0);
+
     std::printf("%s\n", bad == 0 ? "REPRO PASS" : "REPRO FAIL");
     return bad == 0 ? 0 : 1;
 }

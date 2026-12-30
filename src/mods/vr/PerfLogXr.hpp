@@ -11,6 +11,7 @@
 #include <openxr/openxr.h>
 
 #include "PerfLog.hpp"
+#include "UiQuadPerEye.hpp"
 
 namespace uevr::perf {
 
@@ -24,7 +25,8 @@ struct XrBeginFrameProbe {
     }
 };
 
-// xrEndFrame of the frame's layers: the projection views, engine frame and frame state are read after the call.
+// xrEndFrame of the frame's layers: the projection views, engine frame and frame state are read after the call. Not only timing:
+// it is also where the UI becomes a quad for each eye (UiQuadPerEye.hpp), so this one stays when VR_PerfLog goes.
 template <typename ProjectionViews, typename FrameCount, typename FrameState>
 struct XrEndFrameProbe {
     const ProjectionViews& projection_views;
@@ -32,6 +34,7 @@ struct XrEndFrameProbe {
     const FrameState& frame_state;
 
     XrResult operator()(XrSession session, const XrFrameEndInfo* info) const {
+        info = ui_quad_per_eye::g_ui.apply(info);
         const auto start = now_ns();
         const auto result = ::xrEndFrame(session, info);
         const auto end = now_ns();
