@@ -23,6 +23,7 @@
 #include "utility/UObjectAllocatorDiscovery.hpp"
 #include "utility/SceneCaptureLifecycle.hpp"
 #include "PacingRecorderTests.hpp"
+#include "RtProviderProbeTests.hpp"
 #include "SupportHealthTests.hpp"
 #include "SceneStateValidationTests.hpp"
 #include "SceneStateWindowsTests.hpp"
@@ -48,7 +49,6 @@ int test_ue58_ui_initialization();
 int test_ktjl_openxr_factory();
 int test_uobject_browser_cost();
 int test_buffered_rt_texture_call();
-int test_rt_provider_probe();
 
 namespace {
 // Existing SDK tables must remain a byte-for-byte prefix for pre-2.40 plugins.
@@ -675,7 +675,7 @@ int main() {
     failures += test_ktjl_openxr_factory();
     failures += test_uobject_browser_cost();
     failures += test_buffered_rt_texture_call();
-    failures += test_rt_provider_probe();
+    failures += rt_provider_probe_tests::run();
     if (failures != 0) { return 1; }
     std::cout << "Diagnostic safety tests passed\n";
     return 0;

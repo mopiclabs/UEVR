@@ -752,7 +752,6 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	list(APPEND diagnostic-safety-tests_SOURCES
 		"tests/DiagnosticSafetyTests.cpp"
 		"tests/BufferedRTTextureCallTests.cpp"
-		"tests/RtProviderProbeTests.cpp"
 		"tests/UObjectBrowserCostTests.cpp"
 		"tests/CadenceReplayTests.cpp"
 		"tests/LoggingDisabledTests.cpp"
