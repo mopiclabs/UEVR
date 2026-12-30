@@ -97,10 +97,10 @@ namespace provider = uevr::ui_provider;
 
 // The UI provider retry (uevr::ui_provider): a UI draw every 10 ms from `from` to `to`, both in ms. The times of the
 // requests, and -1 for Found, -2 for GiveUp.
-static std::vector<int> ui_draws(provider::State& state, int from, int to, bool wanted, bool found = false) {
+static std::vector<int> ui_draws(provider::State& state, int from, int to, bool wanted, bool found = false, bool pending = false) {
     std::vector<int> out{};
     for (int ms = from; ms < to; ms += 10) {
-        switch (provider::on_ui_draw(state, wanted, found, provider::Clock::time_point{std::chrono::milliseconds{ms}})) {
+        switch (provider::on_ui_draw(state, wanted, found, pending, provider::Clock::time_point{std::chrono::milliseconds{ms}})) {
         case provider::Step::Request: out.push_back(ms); break;
         case provider::Step::Found: out.push_back(-1); break;
         case provider::Step::GiveUp: out.push_back(-2); break;
@@ -134,6 +134,21 @@ static void test_ui_provider_retry() {
     expect(ui_draws(not_wanted, 60000, 69000, true) == Times{68000}, "the wait starts when it is wanted");
     expect(ui_draws(not_wanted, 69000, 80000, false).empty(), "wanted no more: no request");
     expect(ui_draws(not_wanted, 80000, 93000, true) == Times{92000}, "the second wait starts over; the first request still counts");
+
+    // The engine does not take the request for 50 s while the UI is drawn, as in a start movie.
+    provider::State pending{};
+    expect(ui_draws(pending, 0, 8010, true) == Times{8000}, "the first request");
+    expect(ui_draws(pending, 8010, 58000, true, false, true).empty() && pending.requests == 1 && !pending.done,
+        "not taken yet: no second request, and no giving up");
+    expect(ui_draws(pending, 58000, 120000, true) == Times{70000, 90000, -2}, "taken after 58 s: the other two come 12 and 20 s of drawing later");
+
+    provider::State taken_late{};
+    expect(ui_draws(taken_late, 0, 8010, true) == Times{8000} && ui_draws(taken_late, 8010, 30000, true, false, true).empty(), "one request, not taken");
+    expect(ui_draws(taken_late, 30000, 120000, true, true, true) == Times{-1}, "found while a request is pending: said once, nothing after it");
+
+    provider::State others{};
+    expect(ui_draws(others, 0, 7900, true).empty() && ui_draws(others, 7900, 7910, true, false, true).empty(), "somebody else asks for a rebuild after 7.9 s");
+    expect(ui_draws(others, 7910, 16000, true) == Times{15910}, "the wait starts anew after it");
 
     // Loads: no UI draw for seconds at a time.
     provider::State loading{};
