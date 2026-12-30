@@ -74,3 +74,7 @@
     // VR_MopicMovedViewOptions (default on): stereo, the picture's place and movies in both eyes on UE4 engines with moved
     // view options (vr/MopicMovedViewOptions.hpp). No effect on any other engine.
     bool is_moved_view_options_fix_enabled() const { return m_mopic_moved_view_options->value(); }
+
+    // Before each UI draw, on the render thread: reallocates the viewport when the game's UI can't be moved to its own
+    // layer for want of a render target provider (uevr::ui_provider in vr/MopicUiLayout.hpp).
+    void on_pre_slate_draw_window(void* renderer, void* command_list, sdk::FViewportInfo* viewport_info) override;

@@ -1,7 +1,12 @@
+#include "mods/vr/MopicUiLayout.hpp"
 #include "mods/vr/SlatePoseHandoffPolicy.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
+#include <utility>
+#include <vector>
 
 using namespace uevr::slate_pose_handoff;
 
@@ -88,7 +93,67 @@ static void test_initial_state() {
     }
 }
 
+namespace provider = uevr::ui_provider;
+
+// The UI provider retry (uevr::ui_provider): a UI draw every 10 ms from `from` to `to`, both in ms. The times of the
+// requests, and -1 for Found, -2 for GiveUp.
+static std::vector<int> ui_draws(provider::State& state, int from, int to, bool wanted, bool found = false) {
+    std::vector<int> out{};
+    for (int ms = from; ms < to; ms += 10) {
+        switch (provider::on_ui_draw(state, wanted, found, provider::Clock::time_point{std::chrono::milliseconds{ms}})) {
+        case provider::Step::Request: out.push_back(ms); break;
+        case provider::Step::Found: out.push_back(-1); break;
+        case provider::Step::GiveUp: out.push_back(-2); break;
+        default: break;
+        }
+    }
+    return out;
+}
+
+static void test_ui_provider_retry() {
+    using Times = std::vector<int>;
+
+    provider::State never{};
+    expect(ui_draws(never, 0, 120000, true) == Times{3000, 10000, 30000, -2}, "no provider: 3, 10 and 30 s, then give up");
+    expect(ui_draws(never, 120000, 240000, true, true).empty(), "nothing after giving up");
+
+    provider::State at_once{};
+    expect(ui_draws(at_once, 0, 10, true, true).empty() && ui_draws(at_once, 10, 120000, true).empty(),
+        "a UI that is found at once never asks, not even if its texture goes away later");
+
+    provider::State by_itself{};
+    expect(ui_draws(by_itself, 0, 2900, true).empty() && ui_draws(by_itself, 2900, 120000, true, true).empty(),
+        "found within 3 s: no request and no line");
+
+    provider::State second{};
+    expect(ui_draws(second, 0, 10500, true) == Times{3000, 10000}, "two requests by 10.5 s");
+    expect(ui_draws(second, 10500, 120000, true, true) == Times{-1}, "found after the second: said once, no third request");
+
+    provider::State not_wanted{};
+    expect(ui_draws(not_wanted, 0, 60000, false).empty(), "VR off, 2D, no scene yet: no request");
+    expect(ui_draws(not_wanted, 60000, 64000, true) == Times{63000}, "the wait starts when it is wanted");
+    expect(ui_draws(not_wanted, 64000, 80000, false).empty(), "wanted no more: no request");
+    expect(ui_draws(not_wanted, 80000, 90000, true) == Times{87000}, "the second wait starts over; the first request still counts");
+
+    provider::State loading{};
+    expect(ui_draws(loading, 0, 1000, true).empty(), "first draws");
+    expect(ui_draws(loading, 50000, 56990, true) == Times{50000}, "no draw for 49 s: one request, not all three at once");
+    expect(ui_draws(loading, 56990, 57010, true) == Times{57000}, "the next one 7 s later");
+}
+
+static void test_ui_provider_engines() {
+    using provider::engine_has_provider;
+    using Version = std::pair<int, int>;
+    expect(engine_has_provider(Version{4, 18}) && engine_has_provider(Version{4, 27}), "UE4");
+    expect(engine_has_provider(Version{5, 0}) && engine_has_provider(Version{5, 3}) && engine_has_provider(Version{5, 4}), "UE 5.0-5.4");
+    expect(!engine_has_provider(Version{5, 5}) && !engine_has_provider(Version{5, 7}), "UE 5.5+ has no provider to wait for");
+    expect(engine_has_provider(std::nullopt) && engine_has_provider(Version{0, 0}) && engine_has_provider(Version{1, 0}),
+        "no version, or the game's own: counts");
+}
+
 int main() {
+    test_ui_provider_retry();
+    test_ui_provider_engines();
     test_hooked_then_same_frame();
     test_no_command_both_calls();
     test_no_command_then_command();
