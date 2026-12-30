@@ -1198,13 +1198,6 @@ void CVarManager::enforce_native_stereo_fix_cvars() {
 // (2026-11-20). Even placed right the cut-out shows one eye's silhouette to both
 // eyes, and the fighter part that cuts the HUD is behind the screen plane in nearly every case. "Hide in VR" keeps the
 // HUD whole: the variable is held at 0 while VR renders in stereo and the game's own value goes back when it does not.
-// "Cut out for each eye", the default, (mods/vr/HudCutoutPerEye.hpp) leaves the variable
-// alone, turns the game's own cut off by clearing the stencil its marked HUD draws read while their command list runs (put
-// back behind it) and cuts each eye's UI copy with that eye's stencil; it holds the variable at 0 ("Hide") until one of the
-// game's cut-out pixel shaders is recognised, and for the rest of the session once anything it relies on is missing or fails (one log line per cause). It works in a
-// Mopic XR session only: the mapping needs the size the runtime shows the UI quad at (QUAD_FIT_K), so on any other runtime
-// it is "Hide". Nothing runs outside TEKKEN 8's process: the variable is its own, and looking up one that a game does not have
-// walks its whole console variable table.
 void CVarManager::enforce_game_hud_character_cutouts(sdk::UGameEngine* engine) {
     const auto now = std::chrono::steady_clock::now();
 

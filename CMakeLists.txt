@@ -2407,6 +2407,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/UE59PlanarReflection.hpp"
 	"src/mods/vr/UE59Slate.hpp"
 	"src/mods/vr/UE59ViewExtension.hpp"
+	"src/mods/vr/UiQuadPerEye.hpp"
 	"src/mods/vr/d3d12/ComPtr.hpp"
 	"src/mods/vr/d3d12/CommandContext.hpp"
 	"src/mods/vr/d3d12/DirectXTK.hpp"
