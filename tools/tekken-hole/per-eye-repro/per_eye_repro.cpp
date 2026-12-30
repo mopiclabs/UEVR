@@ -749,6 +749,20 @@ int stage() {
         check(ok && info.layerCount == 3 && info.layers == all, "the layers, another UI distance: a quad for each eye in the place of the one", again, 0);
     }
 
+    {  // a frame cut for each eye: the right eye's quad has its own image, also where both quads stand at one place
+        ex.right_image = reinterpret_cast<XrSwapchain>(uintptr_t{2});
+        shared.subImage.swapchain = reinterpret_cast<XrSwapchain>(uintptr_t{1});
+        const auto* out = ex.apply(&info);
+        const auto quad = [&](int i) { return *reinterpret_cast<const XrCompositionLayerQuad*>(out->layers[1 + i]); };
+        const bool ok = out->layerCount == 4 && quad(0).subImage.swapchain == shared.subImage.swapchain && quad(1).subImage.swapchain == ex.right_image &&
+                        quad(0).eyeVisibility == XR_EYE_VISIBILITY_LEFT && quad(1).eyeVisibility == XR_EYE_VISIBILITY_RIGHT &&
+                        quad(1).subImage.imageRect.extent.width == 3840;
+        check(ok, "the layers of a cut frame: each eye's quad with its own image", 0, 0);
+        ex.right_image = XR_NULL_HANDLE;
+        out = ex.apply(&info);
+        check(quad(1).subImage.swapchain == shared.subImage.swapchain, "the next frame, not cut: both quads with the one image", 0, 0);
+    }
+
     info.layerCount = 2;
     info.layers = no_ui;
     check(ex.apply(&info) == &info, "the layers without the UI quad (a cylinder, the UI off): the frame itself", 0, 0);

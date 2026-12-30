@@ -1,6 +1,6 @@
-// Mopic: Present-path code that UEVR upstream does not have, moved out of VR::on_present, VR::on_post_present,
-// OverlayComponent::OpenXR::generate_slate_quad and D3D12Component::on_frame so a joeyhodge release that rewrites those meets one
-// call in each (MOPIC.md, "Updating to a new joeyhodge release").
+// Mopic: Present-path code that UEVR upstream does not have, moved out of VR::on_present, VR::on_post_present and
+// OverlayComponent::OpenXR::generate_slate_quad so a joeyhodge release that rewrites those meets one call in each (MOPIC.md,
+// "Updating to a new joeyhodge release").
 
 #include <bit>
 #include <chrono>
@@ -59,9 +59,16 @@ void VR::begin_duplicate_present_check() {
 
 // The views are the ones end_frame submits this frame with (OpenXR::get_submit_state).
 void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, float share) {
+    constexpr auto RIGHT = (uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT;
     auto& ui = ui_quad_per_eye::g_ui;
-    ui.shared = nullptr;
+    // A cut frame goes out as two quads wherever they stand, also where the views below are missing: one for both eyes would show
+    // the right eye the left eye's copy. An image that was never released can't be submitted.
+    const auto cut = layer.eyeVisibility == XR_EYE_VISIBILITY_BOTH && frame() && VR::get()->d3d12().openxr().ever_acquired(RIGHT);
     const auto own_distance = share != 1.0f && xr.is_mopic_display;
+    ui.shared = cut ? &layer : nullptr;
+    ui.right_image = cut ? xr.swapchains[RIGHT].handle : XR_NULL_HANDLE;
+    ui.pose[0] = ui.pose[1] = layer.pose;
+    ui.size[0] = ui.size[1] = layer.size;
 
     if (!mode_on() && !own_distance) {
         return;
@@ -96,7 +103,7 @@ void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQua
         return;
     }
 
-    if (own_distance) {
+    if (cut || own_distance) {
         place(0, ui.pose[0], ui.size[0]);
         place(1, ui.pose[1], ui.size[1]);
     }
@@ -112,23 +119,4 @@ void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQua
             spdlog::info("[VR] UI distance x{:.3f} the default: the UI goes out as a quad for each eye", share);
         }
     }
-}
-
-bool hud_cutout_per_eye::add_quads(std::vector<XrCompositionLayerBaseHeader*>& layers, bool right_acquired, const vrmod::UILayerPoseBasis* pose_basis) {
-    using Image = runtimes::OpenXR::SwapchainIndex;
-
-    if (!frame() || !right_acquired) {
-        return false;
-    }
-
-    auto& overlay = VR::get()->get_overlay_component().get_openxr();
-    const auto add = [&](Image image, XrEyeVisibility eye) {
-        if (const auto layer = overlay.generate_slate_layer(image, eye, pose_basis)) {
-            layers.push_back(&layer->get());
-        }
-    };
-
-    add(Image::UI, XR_EYE_VISIBILITY_LEFT);
-    add(Image::UI_RIGHT, XR_EYE_VISIBILITY_RIGHT);
-    return true;
 }

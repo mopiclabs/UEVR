@@ -3,7 +3,8 @@
 // UEVR's UI distance on the Mopic XR runtime. With auto-convergence the runtime brings a UI quad both eyes see to the screen's
 // depth, wherever the app put it. So while the distance is not the default, that quad goes out as two, one for each eye: each
 // stands on the screen and shows its eye the same picture as before (hud_cutout_per_eye::place_quad), so the runtime has nothing
-// to move and the distance stays in force.
+// to move and the distance stays in force. A frame whose UI was cut for each eye (HudCutoutPerEye.hpp) goes out as two at any
+// distance: the right eye's copy is in an image of its own.
 //
 // The exchange is made in the frame's layers as they are submitted (uevr::perf::XrEndFrameProbe): D3D11 and D3D12, and every
 // game's UI, pass there. Placed by hud_cutout_per_eye::place_layer. Present thread only.
@@ -18,6 +19,7 @@ struct Exchange {
     const XrCompositionLayerQuad* shared{};  // the UI quad for both eyes; none: every layer goes out as it is
     XrPosef pose[2]{};  // where it stands for the left and for the right eye
     XrExtent2Df size[2]{};
+    XrSwapchain right_image{XR_NULL_HANDLE};  // the right eye's image; none: both eyes see the shared quad's
 
     // The frame with the two quads in the shared one's place, good until the next call; `info` itself when it is not in there.
     const XrFrameEndInfo* apply(const XrFrameEndInfo* info) {
@@ -33,6 +35,10 @@ struct Exchange {
             m_quads[eye].eyeVisibility = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
             m_quads[eye].pose = pose[eye];
             m_quads[eye].size = size[eye];
+        }
+
+        if (right_image != XR_NULL_HANDLE) {
+            m_quads[1].subImage.swapchain = right_image;
         }
 
         m_layers.assign(first, at);

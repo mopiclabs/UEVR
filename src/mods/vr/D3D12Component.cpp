@@ -5959,9 +5959,6 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         right_layer.has_value(),
                         quad_layers.size());
                 }
-            } else if (!suppress_ui_copy && m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI) &&
-                hud_cutout_per_eye::add_quads(quad_layers, m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT), ui_pose_basis_ptr)) {
-                // VR_GameHUDCharacterCutouts "Cut out for each eye": the UI goes out as left / right eye quads
             } else if (!suppress_ui_copy && m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI)) {
                 const auto slate_layer = openxr_overlay.generate_slate_layer(runtimes::OpenXR::SwapchainIndex::UI, XrEyeVisibility::XR_EYE_VISIBILITY_BOTH, ui_pose_basis_ptr);
 

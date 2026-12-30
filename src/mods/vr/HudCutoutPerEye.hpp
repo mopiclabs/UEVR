@@ -9,7 +9,8 @@
 //     ExecuteCommandLists, the only place where the order the GPU runs the lists in (and so the target and its state) is
 //     known, a list with marked HUD draws is submitted between two of ours, which save and clear the plane and put it back.
 //     No other list sees the cleared stencil; other work inside that list does (counted in the log).
-//     polaris.UICharacterPriority stays as the game set it (so its per-element marks stay). A list whose target or state
+//     polaris.UICharacterPriority stays as the game set it (so its per-element marks stay), except that CVarManager holds it
+//     at 0 ("Hide") until one of the game's cut-out pixel shaders is recognised. A list whose target or state
 //     is not known, or that uses the target itself, is submitted as it is: that frame shows the game's own cut. Only
 //     marked elements for many frames in a row with no clear hide the cut-outs for the session (scan::own_cut_on());
 //  2. the marked elements' rectangles are built on the GPU at each Slate list's Close (HudCutoutSlateScan.hpp);
@@ -40,17 +41,12 @@
 // 1 m at 1 m to the screen's height. At rest the screen is at UEVR's default UI distance.
 
 #include <cstdint>
-#include <vector>
 
 #include <d3d12.h>
 
-struct XrCompositionLayerBaseHeader;
 struct XrCompositionLayerQuad;
 namespace runtimes {
 struct OpenXR;
-}
-namespace vrmod {
-struct UILayerPoseBasis;
 }
 
 namespace hud_cutout_per_eye {
@@ -72,7 +68,7 @@ void on_process_exit();
 // The process is TEKKEN 8's (full game and demo both run Polaris-Win64-Shipping.exe), decided once from the exe name
 // (logged once). Outside it D3D12Hook skips every call below and set_mode(true) fails the session (the cut-outs are
 // hidden), so other games pay one static bool per hooked call; CVarManager does not look for polaris.UICharacterPriority
-// there either.
+// there either: looking up a variable a game does not have walks its whole console variable table.
 bool in_game();
 
 // D3D12 hooks, fed only in_game() (cheap): pipeline creation (custom depth pipelines, Slate flag pixel shaders, every pipeline
@@ -111,11 +107,10 @@ struct Quad {
 void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], int eye, float share);
 // place_quad for the UI layer as it is about to be submitted, with the views and the head of the frame it goes out with.
 // Nothing while the mode is off and the UI distance is the default, nor outside a Mopic XR session. With another UI distance a
-// quad for both eyes is also placed for each eye, for the exchange at the submission (UiQuadPerEye.hpp).
-// In mods/MopicVR.cpp, as add_quads: this file's own code stays free of OpenXR (the repro builds it alone).
+// quad for both eyes is also placed for each eye, for the exchange at the submission (UiQuadPerEye.hpp); so is a cut frame's
+// (frame()), whose right eye gets the UI_RIGHT image there.
+// In mods/MopicVR.cpp: this file's own code stays free of OpenXR (the repro builds it alone).
 void place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, float share);
-// The frame's UI as a quad for each eye, its two cut copies, added to the layers. False: not cut, nothing added.
-bool add_quads(std::vector<XrCompositionLayerBaseHeader*>& layers, bool right_acquired, const vrmod::UILayerPoseBasis* pose_basis);
 
 // The same place when the UI goes out as anything but a flat quad (a cylinder): no mapping, so nothing is cut until the next
 // noted quad.
