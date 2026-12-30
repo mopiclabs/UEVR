@@ -10758,7 +10758,6 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         ImGui::TextWrapped("Hardware scheduling: %s", m_has_hw_scheduling ? "Enabled" : "Disabled");
     }
 
-    ImGui::EndGroup();
     //ImGui::EndTable();
 }
 

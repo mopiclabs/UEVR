@@ -23,6 +23,7 @@
 #include "utility/UObjectAllocatorDiscovery.hpp"
 #include "utility/SceneCaptureLifecycle.hpp"
 #include "PacingRecorderTests.hpp"
+#include "RtProviderProbeTests.hpp"
 #include "SupportHealthTests.hpp"
 #include "SceneStateValidationTests.hpp"
 #include "SceneStateWindowsTests.hpp"
@@ -674,6 +675,7 @@ int main() {
     failures += test_ktjl_openxr_factory();
     failures += test_uobject_browser_cost();
     failures += test_buffered_rt_texture_call();
+    failures += rt_provider_probe_tests::run();
     if (failures != 0) { return 1; }
     std::cout << "Diagnostic safety tests passed\n";
     return 0;
