@@ -31,16 +31,26 @@
 // puts the quad at that depth itself, so nothing is left for the runtime to move and the cut stays on the fighter. How
 // another runtime shows a quad is not known, so there the mode is "Hide".
 //
+// UEVR's UI distance stays in force (in TEKKEN 8, with every choice of the setting): the HUD stands at the screen's distance x
+// UI distance / default, so at the default it is on the screen, and at any other as far from it as with a screen that does
+// not move. The runtime would bring such a quad to the screen, so it goes out as two, one for each eye: each is scaled about
+// its eye until it stands on the screen. That eye sees the same picture, and the runtime has nothing to move.
+//
 // ASSUMPTION: the views are FOV_MARGIN larger than the screen, both sides together, and the runtime fits a quad that spans
-// 1 m at 1 m to the screen's height.
+// 1 m at 1 m to the screen's height. At rest the screen is at UEVR's default UI distance.
 
 #include <cstdint>
+#include <vector>
 
 #include <d3d12.h>
 
+struct XrCompositionLayerBaseHeader;
 struct XrCompositionLayerQuad;
 namespace runtimes {
 struct OpenXR;
+}
+namespace vrmod {
+struct UILayerPoseBasis;
 }
 
 namespace hud_cutout_per_eye {
@@ -93,14 +103,19 @@ struct Quad {
     bool view_space{};  // the pose is relative to the head, else in the space of the head and the eyes
 };
 
-// Overlay (present thread, the UI quad's generation), while mode_on(): moves an eye's quad to the screen plane, along the
-// line from the head and scaled with it, so it looks as large as before. With `note` (the left eye's quad, or the one for
-// both eyes; before the right eye's) the plane is taken from the eyes, and the quad as it goes out noted for the cut. The
-// eyes and the head: those the submitted frame was drawn for.
-void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], bool note);
+// Overlay (present thread, the UI quad's generation), while mode_on() or with a `share` (UI distance / default) other than 1:
+// moves the quad to the screen plane x share, along the line from the head and scaled with it, so it looks as large as before.
+// `eye`: 0 the left eye's quad, 1 the right eye's (after the left), -1 one for both. For the left and for both the plane is
+// taken from the eyes and the quad noted for the cut. With a share other than 1 an eye's own quad then goes on to the plane
+// itself (to_plane_for_eye). The eyes and the head: those the submitted frame was drawn for.
+void place_quad(Quad& quad, const Pose& head, const Eye (&eyes)[2], int eye, float share);
 // place_quad for the UI layer as it is about to be submitted, with the views and the head of the frame it goes out with.
-// Nothing while the mode is off. In mods/MopicVR.cpp: this file's own code stays free of OpenXR (the repro builds it alone).
-void place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, bool note);
+// Nothing while the mode is off and the UI distance is the default, nor outside a Mopic XR session of TEKKEN 8.
+// In mods/MopicVR.cpp, as add_quads: this file's own code stays free of OpenXR (the repro builds it alone).
+void place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, float share);
+// The frame's UI as a quad for each eye, added to the layers: its two cut copies, or the one copy twice while the UI distance
+// is not the default (known from the last place_layer). False: nothing added, the UI goes out as one quad.
+bool add_quads(std::vector<XrCompositionLayerBaseHeader*>& layers, bool right_acquired, const vrmod::UILayerPoseBasis* pose_basis);
 
 // The same place when the UI goes out as anything but a flat quad (a cylinder): no mapping, so nothing is cut until the next
 // noted quad.
@@ -110,10 +125,13 @@ void note_no_quad();
 // The distance from the eyes at which their two images meet, which is the screen's; `last` where the eyes give none (both at
 // one point: no 3D). The margin is the same for both eyes and cancels.
 float plane_distance(const Eye (&eyes)[2], float last);
-// Moves the quad to that distance; by less than 0.1 %, or with no distance (0), it stays as it is, and `exact` is set when it
-// stands there. Until then a quad 1 + FOV_MARGIN times as far stays too: on Mopic XR up to 0.1.7 that is the screen. False: it
-// stayed.
-bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance, bool& exact);
+// Moves the quad to that distance x share; by less than 0.1 %, or with no distance (0), it stays as it is, and `exact` is set
+// when it stands there. Until then a quad 1 + FOV_MARGIN times as far stays too: on Mopic XR up to 0.1.7 that is its place.
+// False: it stayed.
+bool to_plane(Quad& quad, const Pose& head, const Eye (&eyes)[2], float distance, float share, bool& exact);
+// Then, for a quad only eyes[eye] sees: scales it about that eye until its middle stands at that distance. The eye sees the
+// same picture. False: it stayed.
+bool to_plane_for_eye(Quad& quad, const Pose& head, const Eye (&eyes)[2], int eye, float distance);
 // HUD uv -> eye uv for the quad as the runtime draws it, {A_Rx, B_Rx, A_Ry, B_Ry, A_Lx, B_Lx, A_Ly, B_Ly}.
 bool map_quad(const Quad& quad, const Pose& head, const Eye (&eyes)[2], float map[8]);
 

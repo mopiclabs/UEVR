@@ -1,6 +1,6 @@
-// Mopic: Present-path code that UEVR upstream does not have, moved out of VR::on_present, VR::on_post_present and
-// OverlayComponent::OpenXR::generate_slate_quad so a joeyhodge release that rewrites those meets one call line in each (MOPIC.md, "Updating to
-// a new joeyhodge release").
+// Mopic: Present-path code that UEVR upstream does not have, moved out of VR::on_present, VR::on_post_present,
+// OverlayComponent::OpenXR::generate_slate_quad and D3D12Component::on_frame so a joeyhodge release that rewrites those meets one
+// call in each (MOPIC.md, "Updating to a new joeyhodge release").
 
 #include <bit>
 #include <chrono>
@@ -55,9 +55,16 @@ void VR::begin_duplicate_present_check() {
     }
 }
 
+namespace {
+// The last UI layer placed had a UI distance other than the default (present thread).
+bool s_own_distance{};
+}
+
 // The views are the ones end_frame submits this frame with (OpenXR::get_submit_state).
-void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, bool note) {
-    if (!mode_on()) {
+void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQuad& layer, bool view_space, float share) {
+    s_own_distance = share != 1.0f && xr.is_mopic_display && in_game();
+
+    if (!mode_on() && !s_own_distance) {
         return;
     }
 
@@ -79,7 +86,28 @@ void hud_cutout_per_eye::place_layer(runtimes::OpenXR& xr, XrCompositionLayerQua
     const auto pose = [](const XrPosef& p) { return std::bit_cast<Pose>(p); };
     const auto eye = [&](const XrView& v) { return Eye{pose(v.pose), {v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown}}; };
     Quad quad{pose(layer.pose), {layer.size.width, layer.size.height}, view_space};
-    place_quad(quad, pose(head.pose), {eye(views[0]), eye(views[1])}, note);
+    const auto seen_by = layer.eyeVisibility == XR_EYE_VISIBILITY_LEFT ? 0 : layer.eyeVisibility == XR_EYE_VISIBILITY_RIGHT ? 1 : -1;
+    place_quad(quad, pose(head.pose), {eye(views[0]), eye(views[1])}, seen_by, share);
     layer.pose = std::bit_cast<XrPosef>(quad.pose);
     layer.size = {quad.size[0], quad.size[1]};
+}
+
+bool hud_cutout_per_eye::add_quads(std::vector<XrCompositionLayerBaseHeader*>& layers, bool right_acquired, const vrmod::UILayerPoseBasis* pose_basis) {
+    using Image = runtimes::OpenXR::SwapchainIndex;
+    const auto cut = frame();
+
+    if (cut ? !right_acquired : !s_own_distance) {
+        return false;
+    }
+
+    auto& overlay = VR::get()->get_overlay_component().get_openxr();
+    const auto add = [&](Image image, XrEyeVisibility eye) {
+        if (const auto layer = overlay.generate_slate_layer(image, eye, pose_basis)) {
+            layers.push_back(&layer->get());
+        }
+    };
+
+    add(Image::UI, XR_EYE_VISIBILITY_LEFT);
+    add(cut ? Image::UI_RIGHT : Image::UI, XR_EYE_VISIBILITY_RIGHT);
+    return true;
 }

@@ -1188,7 +1188,7 @@ std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::
     layer.pose.position = runtimes::OpenXR::to_openxr(glm_matrix[3]);
 
     // VR_GameHUDCharacterCutouts "Cut out for each eye"
-    hud_cutout_per_eye::place_layer(*vr->m_openxr, layer, follows_view, is_left_eye);
+    hud_cutout_per_eye::place_layer(*vr->m_openxr, layer, follows_view, m_parent->m_slate_distance->value() / m_parent->m_slate_distance->default_value());
 
     vr->record_ui_layer_pose_sample(
         pose_basis,
