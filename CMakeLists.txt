@@ -2338,6 +2338,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/KtjLShadowGather.hpp"
 	"src/mods/vr/KtjLShadowGatherHook.hpp"
 	"src/mods/vr/MibChaseHud.hpp"
+	"src/mods/vr/MopicInputIdle.hpp"
 	"src/mods/vr/MopicLeftOnlyPicture.hpp"
 	"src/mods/vr/MopicMovedViewOptions.hpp"
 	"src/mods/vr/MopicNativeStereoPass.hpp"
